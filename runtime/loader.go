@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -28,7 +28,6 @@ type LoadOptions struct {
 }
 
 type Library struct {
-	mu            sync.Mutex
 	handle        uintptr
 	path          string
 	abiInfo       ABIInfo
@@ -36,7 +35,8 @@ type Library struct {
 	symFree       uintptr
 	symFuturePoll uintptr
 	symFutureDrop uintptr
-	closed        bool
+	refs          atomic.Int64 // 1 for the open Library + 1 per live handle/OwnedBytes/in-flight future
+	closed        atomic.Bool
 }
 
 func PlatformLibFilename(stem string) string {
@@ -136,7 +136,7 @@ func Open(opts LoadOptions, wantProtocol uint32, wantSchemaHash uint64) (*Librar
 	}
 
 	committed = true
-	return &Library{
+	lib := &Library{
 		handle:        h,
 		path:          path,
 		abiInfo:       info,
@@ -144,7 +144,9 @@ func Open(opts LoadOptions, wantProtocol uint32, wantSchemaHash uint64) (*Librar
 		symFree:       symFree,
 		symFuturePoll: symFuturePoll,
 		symFutureDrop: symFutureDrop,
-	}, nil
+	}
+	lib.refs.Store(1)
+	return lib, nil
 }
 
 func foreignString(ptr, n uintptr) string {
@@ -181,15 +183,32 @@ func (l *Library) PodLayouts() []PodLayout {
 	return out
 }
 
-func (l *Library) Sym(name string) (uintptr, error) {
-	l.mu.Lock()
-	h := l.handle
-	closed := l.closed
-	l.mu.Unlock()
-	if closed || h == 0 {
-		return 0, fmt.Errorf("scarf: library is closed")
+func (l *Library) retain() bool {
+	for {
+		cur := l.refs.Load()
+		if cur <= 0 {
+			return false
+		}
+		if l.refs.CompareAndSwap(cur, cur+1) {
+			return true
+		}
 	}
-	sym, err := lookupSymbol(h, name)
+}
+
+func (l *Library) release() error {
+	if l.refs.Add(-1) == 0 {
+		return closeSharedLib(l.handle)
+	}
+	return nil
+}
+
+func (l *Library) Sym(name string) (uintptr, error) {
+	if l.closed.Load() || !l.retain() {
+		return 0, ErrClosedLibrary
+	}
+	defer func() { _ = l.release() }()
+
+	sym, err := lookupSymbol(l.handle, name)
 	if err != nil {
 		return 0, fmt.Errorf("scarf: lookup symbol %q in %q: %w", name, l.path, err)
 	}
@@ -197,9 +216,14 @@ func (l *Library) Sym(name string) (uintptr, error) {
 }
 
 func (l *Library) FreeBuf(buf Buf) {
-	if buf.Ptr != 0 && buf.Cap != 0 {
-		call3(l.symFree, buf.Ptr, buf.Len, buf.Cap)
+	if buf.Ptr == 0 || buf.Cap == 0 {
+		return
 	}
+	if !l.retain() {
+		return
+	}
+	call3(l.symFree, buf.Ptr, buf.Len, buf.Cap)
+	_ = l.release()
 }
 
 func (l *Library) TakePanic(buf Buf) *PanicError {
@@ -215,11 +239,23 @@ func (l *Library) TakeOwnedBytes(buf Buf) *OwnedBytes {
 	return newOwnedBytes(l, buf)
 }
 
+// NewObjectHandle creates a concurrency-safe handle tied to this Library's
+// lifetime so Close() will not unload the shared library while the object is
+// still alive.
+func (l *Library) NewObjectHandle(raw uint64, symDrop uintptr) *ObjectHandle {
+	return newObjectHandle(l, raw, symDrop)
+}
+
 // AwaitFuture drives a Rust Future handle to completion or context cancellation.
 // The Rust Future is always dropped before AwaitFuture returns (canceling any
 // pending Rust work when ctx is canceled). When ctxErr is non-nil, outBuf is
 // empty and does not need to be freed.
 func (l *Library) AwaitFuture(ctx context.Context, futHandle uint64) (uintptr, Buf, error) {
+	if !l.retain() {
+		return 0, Buf{}, ErrClosedLibrary
+	}
+	defer func() { _ = l.release() }()
+
 	wakeCh := make(chan struct{}, 1)
 	wakeCBID := registerWakeChan(wakeCh)
 	defer unregisterWakeChan(wakeCBID)
@@ -249,16 +285,10 @@ func (l *Library) AwaitFuture(ctx context.Context, futHandle uint64) (uintptr, B
 }
 
 func (l *Library) Close() error {
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
+	if !l.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	l.closed = true
-	h := l.handle
-	l.handle = 0
-	l.mu.Unlock()
-	return closeSharedLib(h)
+	return l.release()
 }
 
 func resolveLibraryPath(opts LoadOptions) (string, error) {

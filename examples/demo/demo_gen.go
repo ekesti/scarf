@@ -453,7 +453,7 @@ type Counter struct {
 }
 
 func newCounter(lib *Library, raw uint64) *Counter {
-	return &Counter{lib: lib, h: scarf.NewObjectHandle(raw, lib.symDropCounter)}
+	return &Counter{lib: lib, h: lib.base.NewObjectHandle(raw, lib.symDropCounter)}
 }
 
 func (o *Counter) Close() { o.h.Close() }

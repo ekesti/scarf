@@ -163,17 +163,6 @@ When `LoadOptions.ExpectedSHA256` is set, the file digest is verified before loa
 - **Go:** 1.24+ (uses `structs.HostLayout` and `runtime.AddCleanup`).
 - **Rust:** Edition 2024.
 
-## Development
-
-The repository includes a [`devenv`](https://devenv.sh) + `direnv` setup and a [`Justfile`](Justfile):
-
-```sh
-direnv allow
-just check   # format check, clippy, go vet, macOS/Windows cross-build, Rust & Go tests
-just gen     # regenerate examples/demo bindings from rust/examples/demo/src/lib.rs
-just bench   # run Go benchmarks against release cdylib
-```
-
 ## License
 
 [MIT](LICENSE). Made by [Ray](https://github.com/so1ve) & [Ekesti Labs](https://github.com/ekesti) with ♥️

@@ -509,7 +509,7 @@ fn emit_object(out: &mut String, obj: &ObjectDef) {
     );
     ln!(
         out,
-        "\treturn &{go_name}{{lib: lib, h: scarf.NewObjectHandle(raw, lib.symDrop{go_name})}}"
+        "\treturn &{go_name}{{lib: lib, h: lib.base.NewObjectHandle(raw, lib.symDrop{go_name})}}"
     );
     ln!(out, "}}\n");
 

@@ -26,7 +26,10 @@ func (s *ownedBytesState) release() {
 	s.lib = nil
 	s.mu.Unlock()
 	if lib != nil {
-		lib.FreeBuf(buf)
+		if buf.Ptr != 0 && buf.Cap != 0 {
+			call3(lib.symFree, buf.Ptr, buf.Len, buf.Cap)
+		}
+		_ = lib.release()
 	}
 }
 
@@ -39,13 +42,17 @@ type OwnedBytes struct {
 }
 
 func newOwnedBytes(lib *Library, buf Buf) *OwnedBytes {
+	if buf.Ptr == 0 || buf.Cap == 0 {
+		return &OwnedBytes{state: &ownedBytesState{buf: buf}}
+	}
+	if !lib.retain() {
+		return &OwnedBytes{state: &ownedBytesState{closed: true}}
+	}
 	st := &ownedBytesState{lib: lib, buf: buf}
 	ob := &OwnedBytes{state: st}
-	if buf.Ptr != 0 && buf.Cap > 0 {
-		ob.cleanup = runtime.AddCleanup(ob, func(s *ownedBytesState) {
-			s.release()
-		}, st)
-	}
+	ob.cleanup = runtime.AddCleanup(ob, func(s *ownedBytesState) {
+		s.release()
+	}, st)
 	return ob
 }
 
@@ -85,6 +92,7 @@ func (o *OwnedBytes) Close() {
 
 type handleState struct {
 	mu      sync.RWMutex
+	lib     *Library
 	raw     uint64
 	symDrop uintptr
 	closed  bool
@@ -97,12 +105,17 @@ func (s *handleState) drop() {
 		return
 	}
 	s.closed = true
+	lib := s.lib
 	raw := s.raw
 	symDrop := s.symDrop
+	s.lib = nil
 	s.raw = 0
 	s.mu.Unlock()
 	if raw != 0 && symDrop != 0 {
 		call1(symDrop, uintptr(raw))
+	}
+	if lib != nil {
+		_ = lib.release()
 	}
 }
 
@@ -113,14 +126,15 @@ type ObjectHandle struct {
 	cleanup runtime.Cleanup
 }
 
-func NewObjectHandle(raw uint64, symDrop uintptr) *ObjectHandle {
-	st := &handleState{raw: raw, symDrop: symDrop}
-	h := &ObjectHandle{state: st}
-	if raw != 0 && symDrop != 0 {
-		h.cleanup = runtime.AddCleanup(h, func(s *handleState) {
-			s.drop()
-		}, st)
+func newObjectHandle(lib *Library, raw uint64, symDrop uintptr) *ObjectHandle {
+	if raw == 0 || symDrop == 0 || lib == nil || !lib.retain() {
+		return &ObjectHandle{state: &handleState{closed: true}}
 	}
+	st := &handleState{lib: lib, raw: raw, symDrop: symDrop}
+	h := &ObjectHandle{state: st}
+	h.cleanup = runtime.AddCleanup(h, func(s *handleState) {
+		s.drop()
+	}, st)
 	return h
 }
 

@@ -16,6 +16,7 @@ const (
 
 var (
 	ErrClosedHandle  = errors.New("scarf: object handle is closed")
+	ErrClosedLibrary = errors.New("scarf: library is closed")
 	ErrUnexpectedEOF = errors.New("scarf: unexpected end of wire buffer")
 )
 

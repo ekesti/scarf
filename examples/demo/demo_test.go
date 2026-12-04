@@ -477,6 +477,32 @@ func TestLoadFromEmbeddedCacheAndSHA256(t *testing.T) {
 	}
 }
 
+func TestLibraryCloseDefersUnloadUntilHandlesReleased(t *testing.T) {
+	lib, err := Open(demoLibPath(t))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	c := lib.NewCounter(7)
+	ob := lib.MakeOwnedGradient(128)
+
+	// Closing the library before objects/OwnedBytes must not unmap the shared
+	// library prematurely or crash when those resources are later used/closed.
+	if err := lib.Close(); err != nil {
+		t.Fatalf("lib.Close(): %v", err)
+	}
+	if err := lib.Close(); err != nil {
+		t.Fatalf("second lib.Close(): %v", err)
+	}
+	if got := c.Add(5); got != 12 {
+		t.Fatalf("c.Add after lib.Close = %d, want 12", got)
+	}
+	if len(ob.Bytes()) != 128 || ob.Bytes()[10] != 10 {
+		t.Fatalf("OwnedBytes corrupted after lib.Close")
+	}
+	c.Close()
+	ob.Close()
+}
+
 func BenchmarkDemoAddF64ZeroAlloc(b *testing.B) {
 	lib := openDemo(b)
 	b.ReportAllocs()
