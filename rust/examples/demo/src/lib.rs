@@ -1,9 +1,83 @@
 #[scarf::bridge]
 pub mod demo {
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
-    use scarf::{CancelToken, OwnedBytes};
+    use scarf::OwnedBytes;
+
+    static ACTIVE_FUTURES: AtomicU64 = AtomicU64::new(0);
+
+    struct ActiveGuard;
+
+    impl ActiveGuard {
+        fn new() -> Self {
+            ACTIVE_FUTURES.fetch_add(1, Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            ACTIVE_FUTURES.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct SleepState {
+        done: bool,
+        waker: Option<Waker>,
+    }
+
+    struct SleepFuture {
+        duration: Duration,
+        started: bool,
+        state: Arc<Mutex<SleepState>>,
+    }
+
+    fn sleep_ms(ms: u64) -> SleepFuture {
+        SleepFuture {
+            duration: Duration::from_millis(ms),
+            started: false,
+            state: Arc::new(Mutex::new(SleepState {
+                done: ms == 0,
+                waker: None,
+            })),
+        }
+    }
+
+    impl Future for SleepFuture {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.done {
+                    return Poll::Ready(());
+                }
+                st.waker = Some(cx.waker().clone());
+            }
+            if !self.started {
+                self.started = true;
+                let duration = self.duration;
+                let state = Arc::clone(&self.state);
+                std::thread::spawn(move || {
+                    std::thread::sleep(duration);
+                    let waker = {
+                        let mut guard = state.lock().unwrap();
+                        guard.done = true;
+                        guard.waker.take()
+                    };
+                    if let Some(w) = waker {
+                        w.wake();
+                    }
+                });
+            }
+            Poll::Pending
+        }
+    }
 
     #[scarf(pod)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,11 +153,9 @@ pub mod demo {
             self.add(v)
         }
 
-        #[scarf(export(async))]
-        pub fn add_async(&self, delta: i64, delay_ms: u64) -> i64 {
-            if delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-            }
+        #[scarf(export)]
+        pub async fn add_async(&self, delta: i64, delay_ms: u64) -> i64 {
+            sleep_ms(delay_ms).await;
             self.add(delta)
         }
     }
@@ -225,47 +297,42 @@ pub mod demo {
         .unwrap_or(0)
     }
 
-    #[scarf(export(async))]
-    pub fn compute_async(steps: u32, delay_ms: u64, cancel: CancelToken) -> Result<u64, String> {
+    #[scarf(export)]
+    pub fn active_async_futures() -> u64 {
+        ACTIVE_FUTURES.load(Ordering::SeqCst)
+    }
+
+    #[scarf(export)]
+    pub async fn compute_async(steps: u32, delay_ms: u64) -> Result<u64, String> {
+        let _guard = ActiveGuard::new();
         let mut sum = 0u64;
         for i in 1..=steps {
-            if cancel.is_canceled() {
-                return Err("canceled".to_string());
-            }
-            if delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-            }
+            sleep_ms(delay_ms).await;
             sum += u64::from(i);
         }
         Ok(sum)
     }
 
-    #[scarf(export(async))]
-    pub fn compute_async_owned_bytes(
+    #[scarf(export)]
+    pub async fn compute_async_owned_bytes(
         len: usize,
         delay_ms: u64,
-        cancel: CancelToken,
     ) -> Result<OwnedBytes, String> {
-        if delay_ms > 0 {
-            std::thread::sleep(Duration::from_millis(delay_ms));
-        }
-        if cancel.is_canceled() {
-            return Err("canceled".to_string());
-        }
+        let _guard = ActiveGuard::new();
+        sleep_ms(delay_ms).await;
         Ok(make_owned_gradient(len))
     }
 
-    #[scarf(export(async))]
-    pub fn async_with_listener(
+    #[scarf(export)]
+    pub async fn async_with_listener(
         steps: u32,
+        delay_ms: u64,
         listener: Box<dyn ProgressListener>,
-        cancel: CancelToken,
     ) -> Result<u32, String> {
+        let _guard = ActiveGuard::new();
         let mut done = 0;
         for step in 1..=steps {
-            if cancel.is_canceled() {
-                return Err("canceled".to_string());
-            }
+            sleep_ms(delay_ms).await;
             if !listener.on_step(step, "async-step") {
                 break;
             }
@@ -274,8 +341,9 @@ pub mod demo {
         Ok(done)
     }
 
-    #[scarf(export(async))]
-    pub fn async_panic(msg: String) -> Result<u32, String> {
+    #[scarf(export)]
+    pub async fn async_panic(msg: String) -> Result<u32, String> {
+        sleep_ms(1).await;
         panic!("async boom: {msg}");
     }
 }

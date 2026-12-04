@@ -6,7 +6,7 @@ Strongly typed Rust-to-Go FFI bindings without `cgo`.
 
 - **No `cgo`, no C headers.** Annotate a Rust module with `#[scarf::bridge]`, generate the Go package, and import it directly.
 - **Rich Rust types in Go.** Supports `#[repr(C)]` POD structs and slices, records, tagged enums, `Option`, `Vec`, `Result<T, E>` (compatible with `errors.As`), thread-safe opaque objects, Go callbacks, and `context.Context`-aware async functions.
-- **Zero-copy where it matters.** Borrow Go slices (`&[u8]`, `&mut [u8]`, `&[Pod]`, `&mut [Pod]`) directly in Rust, return Rust-allocated buffers without copying via `OwnedBytes`, and run scalar/slice hot paths with zero heap allocations.
+- **Zero-copy buffers.** Borrow Go slices (`&[u8]`, `&mut [u8]`, `&[Pod]`, `&mut [Pod]`) directly in Rust, or return Rust-allocated bytes without copying via `OwnedBytes`.
 
 ## Quick Start
 
@@ -22,7 +22,7 @@ cargo add scarf
 #[scarf::bridge]
 pub mod math {
     use std::sync::atomic::{AtomicI64, Ordering};
-    use scarf::{CancelToken, OwnedBytes};
+    use scarf::OwnedBytes;
 
     #[scarf(pod)]
     #[derive(Clone, Copy)]
@@ -66,11 +66,8 @@ pub mod math {
         Ok(a / b)
     }
 
-    #[scarf(export(async))]
-    pub fn generate(len: usize, cancel: CancelToken) -> Result<OwnedBytes, String> {
-        if cancel.is_canceled() {
-            return Err("canceled".to_string());
-        }
+    #[scarf(export)]
+    pub async fn generate(len: usize) -> Result<OwnedBytes, String> {
         Ok(OwnedBytes::new(vec![0x2a; len]))
     }
 }
@@ -136,7 +133,7 @@ See [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](
 
 | Rust | Go | Notes |
 | --- | --- | --- |
-| `bool`, `i8..i64`, `u8..u64`, `isize`, `usize`, `f32`, `f64` | Matching Go primitives | Passed directly in registers; zero heap allocations |
+| `bool`, `i8..i64`, `u8..u64`, `isize`, `usize`, `f32`, `f64` | Matching Go primitives | Passed directly by value |
 | `&str`, `&[u8]`, `&mut [u8]` | `string`, `[]byte` | Zero-copy borrow for the duration of the call |
 | `#[scarf(pod)] struct`, `&[Pod]`, `&mut [Pod]` | `struct` (`structs.HostLayout`), `[]Pod` | Verified size, alignment, and field offsets |
 | `scarf::OwnedBytes` | `*runtime.OwnedBytes` | Zero-copy Rust-owned buffer; release with `Close()` |
@@ -146,7 +143,7 @@ See [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](
 | `#[scarf(object)] struct` | `*Object` with `Close()` | Backed by `Arc<T>`; safe for concurrent Go calls |
 | `#[scarf(callback)] trait` | Go `interface` | Borrowed (`&dyn Trait`) or owned (`Box<dyn Trait>`) across Rust threads |
 | `Result<T, E>` | `(T, error)` | Rust panics also return `*runtime.PanicError` instead of aborting the process |
-| `#[scarf(export(async))]` (+ optional `CancelToken`) | `(ctx context.Context, ...) (T, error)` | Runs on a Rust worker thread without pinning a Go OS thread |
+| `#[scarf(export)] async fn` | `(ctx context.Context, ...) (T, error)` | Bridges any Rust `Future` via `Waker`; canceling `ctx` drops the `Future` |
 
 ## Loading Shared Libraries
 
@@ -159,16 +156,6 @@ See [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](
 5. `LoadOptions.Embedded` bytes extracted to a SHA-256-keyed cache directory
 
 When `LoadOptions.ExpectedSHA256` is set, the file digest is verified before loading. On every open, `scarf` checks the library's protocol version and schema hash and fails fast if the Go bindings and compiled `cdylib` do not match.
-
-## Benchmarks
-
-Measured on Linux `amd64` (AMD Ryzen 7 PRO 8840HS) with `CGO_ENABLED=0` via `just bench`:
-
-| Benchmark | Time | Memory | Allocations |
-| --- | ---: | ---: | ---: |
-| `AddF64` (scalar float64 call) | 66.9 ns/op | 0 B/op | 0 allocs/op |
-| `SumPod` (zero-copy slice of 256 `Vec2`) | 377.7 ns/op | 0 B/op | 0 allocs/op |
-| `RunWithBorrowedCallback` (Go -> Rust -> Go round-trip) | 917.1 ns/op | 328 B/op | 9 allocs/op |
 
 ## Platforms & Requirements
 

@@ -17,11 +17,9 @@ const (
 	cbStatusPanic   uintptr = 2
 	cbStatusNeedBuf uintptr = 3
 
-	cbMethodDrop       uintptr = math.MaxUint
-	cbMethodDrain      uintptr = math.MaxUint - 1
-	cbMethodAsyncOK    uintptr = math.MaxUint - 2
-	cbMethodAsyncErr   uintptr = math.MaxUint - 3
-	cbMethodAsyncPanic uintptr = math.MaxUint - 4
+	cbMethodDrop  uintptr = math.MaxUint
+	cbMethodDrain uintptr = math.MaxUint - 1
+	cbMethodWake  uintptr = math.MaxUint - 2
 )
 
 type cbOutMeta struct {
@@ -38,80 +36,19 @@ type drainEntry struct {
 // CallbackHandler handles synchronous or multi-threaded method invocations from Rust.
 type CallbackHandler func(methodID uintptr, req []byte, resp *WireWriter) error
 
-// AsyncResult carries the outcome of an #[scarf(export(async))] invocation back to Go.
-type AsyncResult struct {
-	Status  uintptr
-	Payload []byte
-}
-
-// AsyncWaiter bridges a background Rust worker completion to a Go channel with
-// leak-free cancellation support.
-type AsyncWaiter struct {
-	mu        sync.Mutex
-	ch        chan AsyncResult
-	abandoned bool
-	done      bool
-	onAbandon func(status uintptr, payload []byte)
-}
-
-func (w *AsyncWaiter) C() <-chan AsyncResult { return w.ch }
-
-// Abandon marks the caller as no longer waiting (e.g. context canceled).
-// If the Rust result already arrived in the channel, onAbandon runs immediately;
-// otherwise it runs when the Rust worker completes.
-func (w *AsyncWaiter) Abandon() {
-	w.mu.Lock()
-	if w.abandoned {
-		w.mu.Unlock()
-		return
-	}
-	w.abandoned = true
-	alreadyDone := w.done
-	w.mu.Unlock()
-
-	if alreadyDone {
-		select {
-		case res := <-w.ch:
-			if w.onAbandon != nil {
-				w.onAbandon(res.Status, res.Payload)
-			}
-		default:
-		}
-	}
-}
-
-func (w *AsyncWaiter) complete(status uintptr, payload []byte) {
-	w.mu.Lock()
-	if w.done {
-		w.mu.Unlock()
-		return
-	}
-	w.done = true
-	abandoned := w.abandoned
-	w.mu.Unlock()
-
-	if abandoned {
-		if w.onAbandon != nil {
-			w.onAbandon(status, payload)
-		}
-		return
-	}
-	w.ch <- AsyncResult{Status: status, Payload: payload}
-}
-
 var (
 	trampolineOnce sync.Once
 	trampolineAddr uintptr
 
-	cbIDGen      atomic.Uint64
-	drainIDGen   atomic.Uintptr
-	cbHandlers   sync.Map // uint64 -> CallbackHandler
-	asyncWaiters sync.Map // uint64 -> *AsyncWaiter
-	drainBufs    sync.Map // uintptr -> drainEntry
+	cbIDGen    atomic.Uint64
+	drainIDGen atomic.Uintptr
+	cbHandlers sync.Map // uint64 -> CallbackHandler
+	wakeChans  sync.Map // uint64 -> chan struct{}
+	drainBufs  sync.Map // uintptr -> drainEntry
 )
 
 // GlobalTrampolineAddr returns the single process-wide purego.NewCallback address
-// shared across all scarf libraries, callbacks, and async tasks.
+// shared across all scarf libraries, callbacks, and Rust Future wakers.
 func GlobalTrampolineAddr() uintptr {
 	trampolineOnce.Do(func() {
 		trampolineAddr = purego.NewCallback(dispatchTrampoline)
@@ -128,22 +65,23 @@ func RegisterCallback(handler CallbackHandler) uint64 {
 func UnregisterCallback(id uint64) {
 	if id != 0 {
 		cbHandlers.Delete(id)
-		asyncWaiters.Delete(id)
 	}
 }
 
-func RegisterAsyncWaiter(onAbandon func(status uintptr, payload []byte)) (uint64, *AsyncWaiter) {
-	w := &AsyncWaiter{
-		ch:        make(chan AsyncResult, 1),
-		onAbandon: onAbandon,
-	}
+func registerWakeChan(ch chan struct{}) uint64 {
 	id := cbIDGen.Add(1)
-	asyncWaiters.Store(id, w)
-	return id, w
+	wakeChans.Store(id, ch)
+	return id
+}
+
+func unregisterWakeChan(id uint64) {
+	if id != 0 {
+		wakeChans.Delete(id)
+	}
 }
 
 // ActiveCallbackCount returns the current number of live registered callbacks
-// and async waiters.
+// and future wake handles.
 func ActiveCallbackCount() int {
 	n := 0
 	count := func(_, _ any) bool {
@@ -151,7 +89,7 @@ func ActiveCallbackCount() int {
 		return true
 	}
 	cbHandlers.Range(count)
-	asyncWaiters.Range(count)
+	wakeChans.Range(count)
 	return n
 }
 
@@ -176,24 +114,13 @@ func dispatchTrampoline(cbID, methodID, reqPtr, reqLen, outPtr, outCap, outMetaP
 		}
 		return entry.status
 
-	case cbMethodAsyncOK, cbMethodAsyncErr, cbMethodAsyncPanic:
-		v, ok := asyncWaiters.LoadAndDelete(uint64(cbID))
-		if !ok {
-			return cbStatusOK
+	case cbMethodWake:
+		if v, ok := wakeChans.Load(uint64(cbID)); ok {
+			select {
+			case v.(chan struct{}) <- struct{}{}:
+			default:
+			}
 		}
-		var payload []byte
-		if reqPtr != 0 && reqLen > 0 {
-			src := unsafe.Slice((*byte)(foreignPtr(reqPtr)), reqLen)
-			payload = make([]byte, len(src))
-			copy(payload, src)
-		}
-		st := StatusOK
-		if methodID == cbMethodAsyncErr {
-			st = StatusErr
-		} else if methodID == cbMethodAsyncPanic {
-			st = StatusPanic
-		}
-		v.(*AsyncWaiter).complete(st, payload)
 		return cbStatusOK
 	}
 

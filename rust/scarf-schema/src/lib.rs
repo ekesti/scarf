@@ -136,12 +136,6 @@ impl FuncDef {
         self.params.iter().any(|p| p.ty.is_wire_param())
     }
 
-    pub fn has_cancel_token(&self) -> bool {
-        self.params
-            .iter()
-            .any(|p| matches!(p.ty, TypeRef::CancelToken))
-    }
-
     pub fn return_kind(&self) -> ReturnKind<'_> {
         match &self.ret {
             TypeRef::Unit => ReturnKind::Unit,
@@ -161,8 +155,8 @@ impl FuncDef {
             n += 2; // wire_ptr, wire_len
         }
         if self.is_async {
-            // cb_id + optional out_cancel_handle + out_err
-            n += 2 + usize::from(self.has_cancel_token());
+            // out_future_handle, out_err
+            n += 2;
         } else {
             n += match self.return_kind() {
                 ReturnKind::Scalar(_) => 2, // out_ret, out_err
@@ -242,7 +236,6 @@ pub enum TypeRef {
     ObjectRef(String),
     CallbackRef(String),
     CallbackOwned(String),
-    CancelToken,
     Result(Box<Self>, Box<Self>),
 }
 
@@ -263,7 +256,7 @@ impl TypeRef {
     }
 
     pub fn is_wire_param(&self) -> bool {
-        !self.is_direct_param() && !matches!(self, Self::CancelToken)
+        !self.is_direct_param()
     }
 
     pub fn direct_arg_slots(&self) -> usize {
@@ -301,7 +294,6 @@ impl TypeRef {
             Self::ObjectRef(n) => format!("&object:{n}"),
             Self::CallbackRef(n) => format!("&dyn:{n}"),
             Self::CallbackOwned(n) => format!("Box<dyn:{n}>"),
-            Self::CancelToken => "CancelToken".to_string(),
             Self::Result(ok, err) => {
                 format!("Result<{},{}>", ok.canonical_name(), err.canonical_name())
             }
@@ -440,18 +432,7 @@ pub fn validate(schema: &Schema) -> Result<(), SchemaError> {
                 MAX_SYSCALL_ARGS
             )));
         }
-        let mut cancel_count = 0usize;
         for p in &f.params {
-            if matches!(p.ty, TypeRef::CancelToken) {
-                cancel_count += 1;
-                if !f.is_async {
-                    return Err(SchemaError::new(format!(
-                        "CancelToken param in {} is only allowed on #[scarf(export(async))] functions",
-                        f.name
-                    )));
-                }
-                continue;
-            }
             if f.is_async {
                 validate_async_param_type(
                     &p.ty,
@@ -461,12 +442,6 @@ pub fn validate(schema: &Schema) -> Result<(), SchemaError> {
             } else {
                 validate_param_type(&p.ty, schema, &format!("param {} of {}", p.name, f.name))?;
             }
-        }
-        if cancel_count > 1 {
-            return Err(SchemaError::new(format!(
-                "function {} may have at most one CancelToken parameter",
-                f.name
-            )));
         }
         validate_return_type(&f.ret, schema, &format!("return type of {}", f.name))?;
     }
@@ -545,7 +520,7 @@ fn validate_async_param_type(ty: &TypeRef, schema: &Schema, ctx: &str) -> Result
         | TypeRef::PodSliceRef(_)
         | TypeRef::PodSliceMutRef(_)
         | TypeRef::CallbackRef(_) => Err(SchemaError::new(format!(
-            "borrowed type {} in {ctx} is not allowed in #[scarf(export(async))] (use owned String/Vec/Box<dyn ...>)",
+            "borrowed type {} in {ctx} is not allowed in async fn (use owned String/Vec/Box<dyn ...>)",
             ty.canonical_name()
         ))),
         other => validate_value_type(other, schema, ctx),

@@ -16,7 +16,7 @@ import (
 const (
 	DefaultLibName          = "demo"
 	ExpectedProtocolVersion = uint32(1)
-	ExpectedSchemaHash      = uint64(0x67042014445f3381)
+	ExpectedSchemaHash      = uint64(0x6c75692da7a7b18a)
 )
 
 type Vec2 struct {
@@ -311,6 +311,7 @@ type Library struct {
 	symFnRunWithBorrowedCallback uintptr
 	symFnTransformViaCallback    uintptr
 	symFnRunOnWorkerThread       uintptr
+	symFnActiveAsyncFutures      uintptr
 	symFnComputeAsync            uintptr
 	symFnComputeAsyncOwnedBytes  uintptr
 	symFnAsyncWithListener       uintptr
@@ -396,6 +397,10 @@ func OpenWithOptions(opts scarf.LoadOptions) (*Library, error) {
 		return nil, err
 	}
 	if l.symFnRunOnWorkerThread, err = base.Sym("__scarf_fn_run_on_worker_thread"); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	if l.symFnActiveAsyncFutures, err = base.Sym("__scarf_fn_active_async_futures"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
@@ -539,30 +544,27 @@ func (o *Counter) AddAsync(ctx context.Context, delta int64, delayMs uint64) (in
 		return 0, scarf.ErrClosedHandle
 	}
 	defer o.h.Release()
-	asyncCBID, waiter := scarf.RegisterAsyncWaiter(nil)
 	frame := scarf.AcquireFrame()
 	frame.Args[0] = uintptr(selfRaw)
 	frame.Args[1] = uintptr(delta)
 	frame.Args[2] = uintptr(delayMs)
-	frame.Args[3] = uintptr(asyncCBID)
+	frame.Args[3] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[4] = uintptr(unsafe.Pointer(&frame.OutBuf))
 	startStatus := scarf.Call(o.lib.symCounterAddAsync, frame.Args[:5])
+	futHandle := uint64(frame.Ret)
 	startErrBuf := frame.OutBuf
 	scarf.ReleaseFrame(frame)
 	if startStatus == scarf.StatusPanic {
-		scarf.UnregisterCallback(asyncCBID)
 		return 0, o.lib.base.TakePanic(startErrBuf)
 	}
-	var res scarf.AsyncResult
-	select {
-	case res = <-waiter.C():
-	case <-ctx.Done():
-		waiter.Abandon()
-		return 0, ctx.Err()
+	status, outBuf, err := o.lib.base.AwaitFuture(ctx, futHandle)
+	if err != nil {
+		return 0, err
 	}
-	switch res.Status {
+	switch status {
 	case scarf.StatusOK:
-		r := scarf.NewWireReader(res.Payload)
+		defer o.lib.base.FreeBuf(outBuf)
+		r := scarf.NewWireReader(outBuf.Bytes())
 		var out int64
 		var err error
 		out, err = r.ReadI64()
@@ -571,9 +573,10 @@ func (o *Counter) AddAsync(ctx context.Context, delta int64, delayMs uint64) (in
 		}
 		return out, nil
 	case scarf.StatusPanic:
-		return 0, &scarf.PanicError{Message: string(res.Payload)}
+		return 0, o.lib.base.TakePanic(outBuf)
 	default:
-		return 0, scarf.UnexpectedStatusError(res.Status)
+		defer o.lib.base.FreeBuf(outBuf)
+		return 0, scarf.UnexpectedStatusError(status)
 	}
 }
 
@@ -594,7 +597,7 @@ func (l *Library) AddF64(a float64, b float64) float64 {
 func (l *Library) SumPod(points []Vec2) float64 {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
-	frame.Args[0] = uintptr(unsafe.Pointer(unsafe.SliceData(points)))
+	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(points)))
 	frame.Args[1] = uintptr(len(points))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
@@ -609,7 +612,7 @@ func (l *Library) SumPod(points []Vec2) float64 {
 func (l *Library) ScalePodInPlace(points []Vec2, factor float32) {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
-	frame.Args[0] = uintptr(unsafe.Pointer(unsafe.SliceData(points)))
+	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(points)))
 	frame.Args[1] = uintptr(len(points))
 	frame.Args[2] = uintptr(math.Float32bits(factor))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
@@ -623,10 +626,10 @@ func (l *Library) ScalePodInPlace(points []Vec2, factor float32) {
 func (l *Library) XorInto(src []byte, key uint8, dst []byte) (uint, error) {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
-	frame.Args[0] = uintptr(unsafe.Pointer(unsafe.SliceData(src)))
+	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(src)))
 	frame.Args[1] = uintptr(len(src))
 	frame.Args[2] = uintptr(key)
-	frame.Args[3] = uintptr(unsafe.Pointer(unsafe.SliceData(dst)))
+	frame.Args[3] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(dst)))
 	frame.Args[4] = uintptr(len(dst))
 	frame.Args[5] = uintptr(unsafe.Pointer(&frame.OutBuf))
 	status := scarf.Call(l.symFnXorInto, frame.Args[:6])
@@ -663,7 +666,7 @@ func (l *Library) FillPatternInto(count uint, dst []byte) uint {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
 	frame.Args[0] = uintptr(count)
-	frame.Args[1] = uintptr(unsafe.Pointer(unsafe.SliceData(dst)))
+	frame.Args[1] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(dst)))
 	frame.Args[2] = uintptr(len(dst))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[4] = uintptr(unsafe.Pointer(&frame.OutBuf))
@@ -693,7 +696,7 @@ func (l *Library) EchoProfile(profile Profile) Profile {
 	w := &frame.Wire
 	profile.wireEncode(w)
 	wireBytes := w.Bytes()
-	frame.Args[0] = uintptr(unsafe.Pointer(unsafe.SliceData(wireBytes)))
+	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(wireBytes)))
 	frame.Args[1] = uintptr(len(wireBytes))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
 	status := scarf.Call(l.symFnEchoProfile, frame.Args[:3])
@@ -718,7 +721,7 @@ func (l *Library) ShapeArea(shape Shape) float64 {
 	w := &frame.Wire
 	shape.wireEncode(w)
 	wireBytes := w.Bytes()
-	frame.Args[0] = uintptr(unsafe.Pointer(unsafe.SliceData(wireBytes)))
+	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(wireBytes)))
 	frame.Args[1] = uintptr(len(wireBytes))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
@@ -789,7 +792,7 @@ func (l *Library) SafeDiv(a float64, b float64) (float64, error) {
 func (l *Library) Greet(name string) string {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
-	frame.Args[0] = uintptr(unsafe.Pointer(unsafe.StringData(name)))
+	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.StringData(name)))
 	frame.Args[1] = uintptr(len(name))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
 	status := scarf.Call(l.symFnGreet, frame.Args[:3])
@@ -811,7 +814,7 @@ func (l *Library) Greet(name string) string {
 func (l *Library) TriggerPanic(msg string) (int32, error) {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
-	frame.Args[0] = uintptr(unsafe.Pointer(unsafe.StringData(msg)))
+	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.StringData(msg)))
 	frame.Args[1] = uintptr(len(msg))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
 	status := scarf.Call(l.symFnTriggerPanic, frame.Args[:3])
@@ -862,7 +865,7 @@ func (l *Library) RunWithBorrowedCallback(steps uint32, listener ProgressListene
 func (l *Library) TransformViaCallback(data []byte, listener ProgressListener) []uint8 {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
-	frame.Args[0] = uintptr(unsafe.Pointer(unsafe.SliceData(data)))
+	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(data)))
 	frame.Args[1] = uintptr(len(data))
 	cbID1 := registerProgressListener(listener)
 	frame.Args[2] = uintptr(cbID1)
@@ -899,37 +902,42 @@ func (l *Library) RunOnWorkerThread(steps uint32, listener ProgressListener) uin
 	return uint32(frame.Ret)
 }
 
+func (l *Library) ActiveAsyncFutures() uint64 {
+	frame := scarf.AcquireFrame()
+	defer scarf.ReleaseFrame(frame)
+	frame.Args[0] = uintptr(unsafe.Pointer(&frame.Ret))
+	frame.Args[1] = uintptr(unsafe.Pointer(&frame.OutBuf))
+	status := scarf.Call(l.symFnActiveAsyncFutures, frame.Args[:2])
+	if status == scarf.StatusPanic {
+		panic(l.base.TakePanic(frame.OutBuf))
+	}
+	return uint64(frame.Ret)
+}
+
 func (l *Library) ComputeAsync(ctx context.Context, steps uint32, delayMs uint64) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	asyncCBID, waiter := scarf.RegisterAsyncWaiter(nil)
 	frame := scarf.AcquireFrame()
 	frame.Args[0] = uintptr(steps)
 	frame.Args[1] = uintptr(delayMs)
-	frame.Args[2] = uintptr(asyncCBID)
-	var cancelHandle uint64
-	frame.Args[3] = uintptr(unsafe.Pointer(&cancelHandle))
-	frame.Args[4] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	startStatus := scarf.Call(l.symFnComputeAsync, frame.Args[:5])
+	frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
+	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
+	startStatus := scarf.Call(l.symFnComputeAsync, frame.Args[:4])
+	futHandle := uint64(frame.Ret)
 	startErrBuf := frame.OutBuf
 	scarf.ReleaseFrame(frame)
-	defer l.base.DropCancelToken(cancelHandle)
 	if startStatus == scarf.StatusPanic {
-		scarf.UnregisterCallback(asyncCBID)
 		return 0, l.base.TakePanic(startErrBuf)
 	}
-	var res scarf.AsyncResult
-	select {
-	case res = <-waiter.C():
-	case <-ctx.Done():
-		l.base.CancelToken(cancelHandle)
-		waiter.Abandon()
-		return 0, ctx.Err()
+	status, outBuf, err := l.base.AwaitFuture(ctx, futHandle)
+	if err != nil {
+		return 0, err
 	}
-	switch res.Status {
+	switch status {
 	case scarf.StatusOK:
-		r := scarf.NewWireReader(res.Payload)
+		defer l.base.FreeBuf(outBuf)
+		r := scarf.NewWireReader(outBuf.Bytes())
 		var out uint64
 		var err error
 		out, err = r.ReadU64()
@@ -938,16 +946,18 @@ func (l *Library) ComputeAsync(ctx context.Context, steps uint32, delayMs uint64
 		}
 		return out, nil
 	case scarf.StatusErr:
-		r := scarf.NewWireReader(res.Payload)
+		defer l.base.FreeBuf(outBuf)
+		r := scarf.NewWireReader(outBuf.Bytes())
 		msg, err := r.ReadString()
 		if err != nil {
 			return 0, err
 		}
 		return 0, &scarf.RustError{Message: msg}
 	case scarf.StatusPanic:
-		return 0, &scarf.PanicError{Message: string(res.Payload)}
+		return 0, l.base.TakePanic(outBuf)
 	default:
-		return 0, scarf.UnexpectedStatusError(res.Status)
+		defer l.base.FreeBuf(outBuf)
+		return 0, scarf.UnexpectedStatusError(status)
 	}
 }
 
@@ -955,89 +965,67 @@ func (l *Library) ComputeAsyncOwnedBytes(ctx context.Context, lenArg uint, delay
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	asyncCBID, waiter := scarf.RegisterAsyncWaiter(func(st uintptr, payload []byte) {
-		if st == scarf.StatusOK {
-			if buf, err := scarf.DecodeOwnedBuf(payload); err == nil {
-				l.base.FreeBuf(buf)
-			}
-		}
-	})
 	frame := scarf.AcquireFrame()
 	frame.Args[0] = uintptr(lenArg)
 	frame.Args[1] = uintptr(delayMs)
-	frame.Args[2] = uintptr(asyncCBID)
-	var cancelHandle uint64
-	frame.Args[3] = uintptr(unsafe.Pointer(&cancelHandle))
-	frame.Args[4] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	startStatus := scarf.Call(l.symFnComputeAsyncOwnedBytes, frame.Args[:5])
+	frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
+	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
+	startStatus := scarf.Call(l.symFnComputeAsyncOwnedBytes, frame.Args[:4])
+	futHandle := uint64(frame.Ret)
 	startErrBuf := frame.OutBuf
 	scarf.ReleaseFrame(frame)
-	defer l.base.DropCancelToken(cancelHandle)
 	if startStatus == scarf.StatusPanic {
-		scarf.UnregisterCallback(asyncCBID)
 		return nil, l.base.TakePanic(startErrBuf)
 	}
-	var res scarf.AsyncResult
-	select {
-	case res = <-waiter.C():
-	case <-ctx.Done():
-		l.base.CancelToken(cancelHandle)
-		waiter.Abandon()
-		return nil, ctx.Err()
+	status, outBuf, err := l.base.AwaitFuture(ctx, futHandle)
+	if err != nil {
+		return nil, err
 	}
-	switch res.Status {
+	switch status {
 	case scarf.StatusOK:
-		buf, err := scarf.DecodeOwnedBuf(res.Payload)
-		if err != nil {
-			return nil, err
-		}
-		return l.base.TakeOwnedBytes(buf), nil
+		return l.base.TakeOwnedBytes(outBuf), nil
 	case scarf.StatusErr:
-		r := scarf.NewWireReader(res.Payload)
+		defer l.base.FreeBuf(outBuf)
+		r := scarf.NewWireReader(outBuf.Bytes())
 		msg, err := r.ReadString()
 		if err != nil {
 			return nil, err
 		}
 		return nil, &scarf.RustError{Message: msg}
 	case scarf.StatusPanic:
-		return nil, &scarf.PanicError{Message: string(res.Payload)}
+		return nil, l.base.TakePanic(outBuf)
 	default:
-		return nil, scarf.UnexpectedStatusError(res.Status)
+		defer l.base.FreeBuf(outBuf)
+		return nil, scarf.UnexpectedStatusError(status)
 	}
 }
 
-func (l *Library) AsyncWithListener(ctx context.Context, steps uint32, listener ProgressListener) (uint32, error) {
+func (l *Library) AsyncWithListener(ctx context.Context, steps uint32, delayMs uint64, listener ProgressListener) (uint32, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	asyncCBID, waiter := scarf.RegisterAsyncWaiter(nil)
 	frame := scarf.AcquireFrame()
 	frame.Args[0] = uintptr(steps)
-	cbID1 := registerProgressListener(listener)
-	frame.Args[1] = uintptr(cbID1)
-	frame.Args[2] = uintptr(asyncCBID)
-	var cancelHandle uint64
-	frame.Args[3] = uintptr(unsafe.Pointer(&cancelHandle))
+	frame.Args[1] = uintptr(delayMs)
+	cbID2 := registerProgressListener(listener)
+	frame.Args[2] = uintptr(cbID2)
+	frame.Args[3] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[4] = uintptr(unsafe.Pointer(&frame.OutBuf))
 	startStatus := scarf.Call(l.symFnAsyncWithListener, frame.Args[:5])
+	futHandle := uint64(frame.Ret)
 	startErrBuf := frame.OutBuf
 	scarf.ReleaseFrame(frame)
-	defer l.base.DropCancelToken(cancelHandle)
 	if startStatus == scarf.StatusPanic {
-		scarf.UnregisterCallback(asyncCBID)
 		return 0, l.base.TakePanic(startErrBuf)
 	}
-	var res scarf.AsyncResult
-	select {
-	case res = <-waiter.C():
-	case <-ctx.Done():
-		l.base.CancelToken(cancelHandle)
-		waiter.Abandon()
-		return 0, ctx.Err()
+	status, outBuf, err := l.base.AwaitFuture(ctx, futHandle)
+	if err != nil {
+		return 0, err
 	}
-	switch res.Status {
+	switch status {
 	case scarf.StatusOK:
-		r := scarf.NewWireReader(res.Payload)
+		defer l.base.FreeBuf(outBuf)
+		r := scarf.NewWireReader(outBuf.Bytes())
 		var out uint32
 		var err error
 		out, err = r.ReadU32()
@@ -1046,16 +1034,18 @@ func (l *Library) AsyncWithListener(ctx context.Context, steps uint32, listener 
 		}
 		return out, nil
 	case scarf.StatusErr:
-		r := scarf.NewWireReader(res.Payload)
+		defer l.base.FreeBuf(outBuf)
+		r := scarf.NewWireReader(outBuf.Bytes())
 		msg, err := r.ReadString()
 		if err != nil {
 			return 0, err
 		}
 		return 0, &scarf.RustError{Message: msg}
 	case scarf.StatusPanic:
-		return 0, &scarf.PanicError{Message: string(res.Payload)}
+		return 0, l.base.TakePanic(outBuf)
 	default:
-		return 0, scarf.UnexpectedStatusError(res.Status)
+		defer l.base.FreeBuf(outBuf)
+		return 0, scarf.UnexpectedStatusError(status)
 	}
 }
 
@@ -1063,33 +1053,30 @@ func (l *Library) AsyncPanic(ctx context.Context, msg string) (uint32, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	asyncCBID, waiter := scarf.RegisterAsyncWaiter(nil)
 	frame := scarf.AcquireFrame()
 	w := &frame.Wire
 	w.WriteString(msg)
 	wireBytes := w.Bytes()
-	frame.Args[0] = uintptr(unsafe.Pointer(unsafe.SliceData(wireBytes)))
+	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(wireBytes)))
 	frame.Args[1] = uintptr(len(wireBytes))
-	frame.Args[2] = uintptr(asyncCBID)
+	frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
 	startStatus := scarf.Call(l.symFnAsyncPanic, frame.Args[:4])
 	runtime.KeepAlive(wireBytes)
+	futHandle := uint64(frame.Ret)
 	startErrBuf := frame.OutBuf
 	scarf.ReleaseFrame(frame)
 	if startStatus == scarf.StatusPanic {
-		scarf.UnregisterCallback(asyncCBID)
 		return 0, l.base.TakePanic(startErrBuf)
 	}
-	var res scarf.AsyncResult
-	select {
-	case res = <-waiter.C():
-	case <-ctx.Done():
-		waiter.Abandon()
-		return 0, ctx.Err()
+	status, outBuf, err := l.base.AwaitFuture(ctx, futHandle)
+	if err != nil {
+		return 0, err
 	}
-	switch res.Status {
+	switch status {
 	case scarf.StatusOK:
-		r := scarf.NewWireReader(res.Payload)
+		defer l.base.FreeBuf(outBuf)
+		r := scarf.NewWireReader(outBuf.Bytes())
 		var out uint32
 		var err error
 		out, err = r.ReadU32()
@@ -1098,15 +1085,17 @@ func (l *Library) AsyncPanic(ctx context.Context, msg string) (uint32, error) {
 		}
 		return out, nil
 	case scarf.StatusErr:
-		r := scarf.NewWireReader(res.Payload)
+		defer l.base.FreeBuf(outBuf)
+		r := scarf.NewWireReader(outBuf.Bytes())
 		msg, err := r.ReadString()
 		if err != nil {
 			return 0, err
 		}
 		return 0, &scarf.RustError{Message: msg}
 	case scarf.StatusPanic:
-		return 0, &scarf.PanicError{Message: string(res.Payload)}
+		return 0, l.base.TakePanic(outBuf)
 	default:
-		return 0, scarf.UnexpectedStatusError(res.Status)
+		defer l.base.FreeBuf(outBuf)
+		return 0, scarf.UnexpectedStatusError(status)
 	}
 }

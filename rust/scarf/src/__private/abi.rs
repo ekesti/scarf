@@ -14,6 +14,7 @@ const _: () = assert!(
 pub const STATUS_OK: usize = 0;
 pub const STATUS_ERR: usize = 1;
 pub const STATUS_PANIC: usize = 2;
+pub const STATUS_PENDING: usize = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

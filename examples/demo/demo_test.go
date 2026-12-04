@@ -296,12 +296,15 @@ func TestAsyncCompletionCancellationOwnedBytesAndPanic(t *testing.T) {
 		t.Fatalf("ComputeAsync = (%d, %v), want (55, nil)", sum, err)
 	}
 
-	// 2. Cooperative cancellation via context.Context timeout.
+	// 2. Native Future drop cancellation via context.Context timeout.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	_, err = lib.ComputeAsync(ctx, 500, 10)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if active := lib.ActiveAsyncFutures(); active != 0 {
+		t.Fatalf("expected Rust Future to drop on cancel, active=%d", active)
 	}
 
 	// 3. Async returning zero-copy OwnedBytes.
@@ -314,38 +317,43 @@ func TestAsyncCompletionCancellationOwnedBytesAndPanic(t *testing.T) {
 	}
 	ob.Close()
 
-	// 4. Mid-flight cancel of async OwnedBytes exercises leak-free abandon cleanup.
+	// 4. Mid-flight cancel drops Future before OwnedBytes allocation.
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Millisecond)
 	defer cancel2()
 	_, err = lib.ComputeAsyncOwnedBytes(ctx2, 4096, 30)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded on OwnedBytes cancel, got %v", err)
 	}
+	if active := lib.ActiveAsyncFutures(); active != 0 {
+		t.Fatalf("expected OwnedBytes Future to drop on cancel, active=%d", active)
+	}
 
-	// 5. Async combined with owned Box<dyn ProgressListener>.
+	// 5. Async combined with owned Box<dyn ProgressListener>, including mid-flight cancel drop.
 	l := &recordingListener{}
-	done, err := lib.AsyncWithListener(context.Background(), 12, l)
+	done, err := lib.AsyncWithListener(context.Background(), 12, 0, l)
 	if err != nil || done != 12 || len(l.steps) != 12 {
 		t.Fatalf("AsyncWithListener = (%d, %v, steps=%d)", done, err, len(l.steps))
 	}
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel3()
+	_, err = lib.AsyncWithListener(ctx3, 500, 10, &recordingListener{})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on AsyncWithListener cancel, got %v", err)
+	}
 
-	// 6. Panic inside Rust background worker thread returns *scarf.PanicError cleanly.
+	// 6. Panic inside Rust async fn returns *scarf.PanicError cleanly.
 	_, err = lib.AsyncPanic(context.Background(), "worker-crash")
 	var pe *scarf.PanicError
 	if !errors.As(err, &pe) || pe.Message != "async boom: worker-crash" {
 		t.Fatalf("expected PanicError(\"async boom: worker-crash\"), got %T (%v)", err, err)
 	}
 
-	// Allow canceled workers to finish and confirm zero callback entries remain.
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if scarf.ActiveCallbackCount() == before {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	// Dropping Futures cleans up wake handles and captured callbacks synchronously.
 	if after := scarf.ActiveCallbackCount(); after != before {
 		t.Fatalf("async/callback table leaked: before=%d after=%d", before, after)
+	}
+	if active := lib.ActiveAsyncFutures(); active != 0 {
+		t.Fatalf("active async futures leaked: %d", active)
 	}
 }
 

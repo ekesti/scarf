@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"unsafe"
+
+	"github.com/ebitengine/purego"
 )
 
 // LoadOptions configures how a Rust cdylib is located, verified, and loaded.
@@ -25,15 +28,15 @@ type LoadOptions struct {
 }
 
 type Library struct {
-	mu                 sync.Mutex
-	handle             uintptr
-	path               string
-	abiInfo            ABIInfo
-	podLayouts         []PodLayout
-	symFree            uintptr
-	symCancelToken     uintptr
-	symDropCancelToken uintptr
-	closed             bool
+	mu            sync.Mutex
+	handle        uintptr
+	path          string
+	abiInfo       ABIInfo
+	podLayouts    []PodLayout
+	symFree       uintptr
+	symFuturePoll uintptr
+	symFutureDrop uintptr
+	closed        bool
 }
 
 func PlatformLibFilename(stem string) string {
@@ -93,17 +96,17 @@ func Open(opts LoadOptions, wantProtocol uint32, wantSchemaHash uint64) (*Librar
 	if err != nil {
 		return nil, err
 	}
-	symCancelToken, err := reqSym("__scarf_cancel_token")
+	symFuturePoll, err := reqSym("__scarf_future_poll")
 	if err != nil {
 		return nil, err
 	}
-	symDropCancelToken, err := reqSym("__scarf_drop_cancel_token")
+	symFutureDrop, err := reqSym("__scarf_future_drop")
 	if err != nil {
 		return nil, err
 	}
 
 	var info ABIInfo
-	call1(symInfo, uintptr(unsafe.Pointer(&info)))
+	_, _, _ = purego.SyscallN(symInfo, uintptr(unsafe.Pointer(&info)))
 	runtime.KeepAlive(&info)
 
 	if info.ProtocolVersion != wantProtocol {
@@ -124,7 +127,7 @@ func Open(opts LoadOptions, wantProtocol uint32, wantSchemaHash uint64) (*Librar
 	layouts := make([]PodLayout, 0, info.PodCount)
 	for i := range info.PodCount {
 		var raw rawPodLayout
-		ok := call2(symPod, uintptr(i), uintptr(unsafe.Pointer(&raw)))
+		ok, _, _ := purego.SyscallN(symPod, uintptr(i), uintptr(unsafe.Pointer(&raw)))
 		runtime.KeepAlive(&raw)
 		if ok == 0 {
 			break
@@ -134,13 +137,13 @@ func Open(opts LoadOptions, wantProtocol uint32, wantSchemaHash uint64) (*Librar
 
 	committed = true
 	return &Library{
-		handle:             h,
-		path:               path,
-		abiInfo:            info,
-		podLayouts:         layouts,
-		symFree:            symFree,
-		symCancelToken:     symCancelToken,
-		symDropCancelToken: symDropCancelToken,
+		handle:        h,
+		path:          path,
+		abiInfo:       info,
+		podLayouts:    layouts,
+		symFree:       symFree,
+		symFuturePoll: symFuturePoll,
+		symFutureDrop: symFutureDrop,
 	}, nil
 }
 
@@ -212,15 +215,36 @@ func (l *Library) TakeOwnedBytes(buf Buf) *OwnedBytes {
 	return newOwnedBytes(l, buf)
 }
 
-func (l *Library) CancelToken(handle uint64) {
-	if handle != 0 && l.symCancelToken != 0 {
-		call1(l.symCancelToken, uintptr(handle))
-	}
-}
+// AwaitFuture drives a Rust Future handle to completion or context cancellation.
+// The Rust Future is always dropped before AwaitFuture returns (canceling any
+// pending Rust work when ctx is canceled). When ctxErr is non-nil, outBuf is
+// empty and does not need to be freed.
+func (l *Library) AwaitFuture(ctx context.Context, futHandle uint64) (uintptr, Buf, error) {
+	wakeCh := make(chan struct{}, 1)
+	wakeCBID := registerWakeChan(wakeCh)
+	defer unregisterWakeChan(wakeCBID)
+	defer func() {
+		if futHandle != 0 {
+			call1(l.symFutureDrop, uintptr(futHandle))
+		}
+	}()
 
-func (l *Library) DropCancelToken(handle uint64) {
-	if handle != 0 && l.symDropCancelToken != 0 {
-		call1(l.symDropCancelToken, uintptr(handle))
+	for {
+		frame := AcquireFrame()
+		frame.Args[0] = uintptr(futHandle)
+		frame.Args[1] = uintptr(wakeCBID)
+		frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
+		status := Call(l.symFuturePoll, frame.Args[:3])
+		outBuf := frame.OutBuf
+		ReleaseFrame(frame)
+		if status != StatusPending {
+			return status, outBuf, nil
+		}
+		select {
+		case <-wakeCh:
+		case <-ctx.Done():
+			return 0, Buf{}, ctx.Err()
+		}
 	}
 }
 

@@ -1,5 +1,4 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::wire::{WireError, WireReader, WireWriter};
 
@@ -24,9 +23,7 @@ pub const CB_STATUS_NEED_BUF: usize = 3;
 
 pub const CB_METHOD_DROP: usize = usize::MAX;
 pub const CB_METHOD_DRAIN: usize = usize::MAX - 1;
-pub const CB_METHOD_ASYNC_OK: usize = usize::MAX - 2;
-pub const CB_METHOD_ASYNC_ERR: usize = usize::MAX - 3;
-pub const CB_METHOD_ASYNC_PANIC: usize = usize::MAX - 4;
+pub const CB_METHOD_WAKE: usize = usize::MAX - 2;
 
 const STACK_OUT_CAP: usize = 256;
 
@@ -128,75 +125,16 @@ pub fn drop_callback(cb_id: u64) {
     let _ = tramp(cb_id as usize, CB_METHOD_DROP, 0, 0, 0, 0, 0);
 }
 
-/// Completes a pending Go async call from a Rust worker thread.
-pub fn complete_async(cb_id: u64, status: usize, payload: &[u8]) {
+/// Wakes a Go goroutine awaiting a Rust `Future` via the single-slot
+/// trampoline.
+pub fn wake_go(cb_id: u64) {
     if cb_id == 0 {
         return;
     }
     let Some(tramp) = try_load_trampoline() else {
         return;
     };
-    let method = match status {
-        super::abi::STATUS_OK => CB_METHOD_ASYNC_OK,
-        super::abi::STATUS_ERR => CB_METHOD_ASYNC_ERR,
-        _ => CB_METHOD_ASYNC_PANIC,
-    };
-    let _ = tramp(
-        cb_id as usize,
-        method,
-        slice_ptr(payload),
-        payload.len(),
-        0,
-        0,
-        0,
-    );
-}
-
-/// Cooperative cancellation token passed to `#[scarf(export(async))]`
-/// functions. Triggered automatically when Go's `context.Context` is canceled
-/// or times out.
-#[derive(Clone, Debug, Default)]
-pub struct CancelToken {
-    canceled: Arc<AtomicBool>,
-}
-
-impl CancelToken {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn cancel(&self) {
-        self.canceled.store(true, Ordering::Release);
-    }
-
-    pub fn is_canceled(&self) -> bool {
-        self.canceled.load(Ordering::Acquire)
-    }
-
-    pub fn into_raw_handle(self) -> u64 {
-        super::handle::arc_into_handle(self.canceled)
-    }
-
-    /// Cancels a token given its raw handle without consuming ownership.
-    ///
-    /// # Safety
-    /// `handle` must be 0 or a live handle created by
-    /// [`Self::into_raw_handle`].
-    pub unsafe fn cancel_raw_handle(handle: u64) {
-        if handle != 0 {
-            let flag = unsafe { super::handle::borrow_handle::<AtomicBool>(handle) };
-            flag.store(true, Ordering::Release);
-        }
-    }
-
-    /// Drops a raw cancel handle created by [`Self::into_raw_handle`].
-    ///
-    /// # Safety
-    /// `handle` must be 0 or a live handle created by
-    /// [`Self::into_raw_handle`], and must not be dropped more than once.
-    pub unsafe fn drop_raw_handle(handle: u64) {
-        unsafe { super::handle::drop_handle::<AtomicBool>(handle) };
-    }
+    let _ = tramp(cb_id as usize, CB_METHOD_WAKE, 0, 0, 0, 0, 0);
 }
 
 pub fn encode_req<F: FnOnce(&mut WireWriter)>(f: F) -> Vec<u8> {

@@ -62,7 +62,7 @@ fn strip_scarf_attrs(attrs: &mut Vec<Attribute>) {
 }
 
 fn clean_export_attrs(attrs: &mut Vec<Attribute>) {
-    let is_export = matches!(parse_scarf_attr(attrs), Ok(Some(ScarfAttr::Export { .. })));
+    let is_export = matches!(parse_scarf_attr(attrs), Ok(Some(ScarfAttr::Export)));
     strip_scarf_attrs(attrs);
     if is_export {
         attrs.push(syn::parse_quote!(#[allow(clippy::needless_pass_by_value)]));
@@ -177,13 +177,17 @@ fn generate_ffi_module(schema: &Schema) -> TokenStream2 {
             }
 
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn __scarf_cancel_token(handle: u64) {
-                unsafe { ::scarf::CancelToken::cancel_raw_handle(handle) };
+            pub unsafe extern "C" fn __scarf_future_poll(
+                handle: usize,
+                wake_cb_id: u64,
+                out_buf: *mut ::scarf::__private::ScarfBuf,
+            ) -> usize {
+                unsafe { ::scarf::__private::future::poll_future_handle(handle, wake_cb_id, out_buf) }
             }
 
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn __scarf_drop_cancel_token(handle: u64) {
-                unsafe { ::scarf::CancelToken::drop_raw_handle(handle) };
+            pub unsafe extern "C" fn __scarf_future_drop(handle: usize) {
+                unsafe { ::scarf::__private::future::drop_future_handle(handle) };
             }
 
             #(#object_drops)*
@@ -512,7 +516,6 @@ fn prepare_call(f: &FuncDef) -> PreparedCall {
                 });
                 call_args.push(quote!(#local));
             }
-            TypeRef::CancelToken => call_args.push(quote!(__scarf_cancel_token)),
             _ => call_args.push(quote!(#local)),
         }
     }
@@ -714,21 +717,11 @@ fn gen_func_export(f: &FuncDef) -> TokenStream2 {
 }
 
 fn finish_async_export(f: &FuncDef, sym: &syn::Ident, prep: &mut PreparedCall) -> TokenStream2 {
-    prep.c_params.push(quote!(__scarf_async_cb_id: usize));
-    if f.has_cancel_token() {
-        prep.c_params.push(quote!(__scarf_out_cancel: *mut u64));
-        prep.prep_stmts.push(quote! {
-            let __scarf_cancel_token = ::scarf::CancelToken::new();
-            let __scarf_cancel_handle = __scarf_cancel_token.clone().into_raw_handle();
-            if !__scarf_out_cancel.is_null() {
-                unsafe { *__scarf_out_cancel = __scarf_cancel_handle; }
-            }
-        });
-    }
+    prep.c_params.push(quote!(__scarf_out_handle: *mut usize));
     prep.c_params
         .push(quote!(__scarf_out_err: *mut ::scarf::__private::ScarfBuf));
 
-    let worker_body = encode_async_completion(&f.ret, &prep.invoke);
+    let future_body = encode_async_result(&f.ret, &prep.invoke);
     let c_params = &prep.c_params;
     let prep_stmts = &prep.prep_stmts;
 
@@ -738,35 +731,13 @@ fn finish_async_export(f: &FuncDef, sym: &syn::Ident, prep: &mut PreparedCall) -
             unsafe {
                 ::scarf::__private::catch_ffi(__scarf_out_err, || {
                     #(#prep_stmts)*
-                    let __scarf_cb = __scarf_async_cb_id as u64;
-                    std::thread::spawn(move || {
-                        let mut __scarf_panic_buf = ::scarf::__private::ScarfBuf::empty();
-                        let __scarf_st = unsafe {
-                            ::scarf::__private::catch_ffi(&mut __scarf_panic_buf, || {
-                                #worker_body
-                                ::scarf::__private::STATUS_OK
-                            })
-                        };
-                        if __scarf_st == ::scarf::__private::STATUS_PANIC {
-                            let __scarf_msg = if !__scarf_panic_buf.ptr.is_null() && __scarf_panic_buf.len > 0 {
-                                unsafe { std::slice::from_raw_parts(__scarf_panic_buf.ptr, __scarf_panic_buf.len).to_vec() }
-                            } else {
-                                b"rust async panic".to_vec()
-                            };
-                            unsafe {
-                                ::scarf::__private::free_buf(
-                                    __scarf_panic_buf.ptr,
-                                    __scarf_panic_buf.len,
-                                    __scarf_panic_buf.cap,
-                                );
-                            }
-                            ::scarf::__private::callback::complete_async(
-                                __scarf_cb,
-                                ::scarf::__private::STATUS_PANIC,
-                                &__scarf_msg,
-                            );
-                        }
-                    });
+                    let __scarf_fut = async move {
+                        #future_body
+                    };
+                    let __scarf_handle = ::scarf::__private::future::into_future_handle(__scarf_fut);
+                    if !__scarf_out_handle.is_null() {
+                        unsafe { *__scarf_out_handle = __scarf_handle; }
+                    }
                     ::scarf::__private::STATUS_OK
                 })
             }
@@ -777,14 +748,7 @@ fn finish_async_export(f: &FuncDef, sym: &syn::Ident, prep: &mut PreparedCall) -
 fn encode_async_ok_value(ty: &TypeRef, val: &TokenStream2) -> TokenStream2 {
     match ty {
         TypeRef::Unit => quote!(Vec::<u8>::new()),
-        TypeRef::OwnedBytes => quote! {{
-            let __scarf_buf = ::scarf::__private::ScarfBuf::from_vec(#val.into_vec());
-            let mut __scarf_w = ::scarf::__private::wire::WireWriter::with_capacity(24);
-            __scarf_w.write_u64(__scarf_buf.ptr as usize as u64);
-            __scarf_w.write_u64(__scarf_buf.len as u64);
-            __scarf_w.write_u64(__scarf_buf.cap as u64);
-            __scarf_w.into_vec()
-        }},
+        TypeRef::OwnedBytes => quote!(#val.into_vec()),
         TypeRef::Object(_) => {
             quote!(::scarf::__private::handle::into_handle(#val).to_le_bytes().to_vec())
         }
@@ -792,42 +756,23 @@ fn encode_async_ok_value(ty: &TypeRef, val: &TokenStream2) -> TokenStream2 {
     }
 }
 
-fn encode_async_completion(ret: &TypeRef, invoke: &TokenStream2) -> TokenStream2 {
+fn encode_async_result(ret: &TypeRef, invoke: &TokenStream2) -> TokenStream2 {
     match ret {
         TypeRef::Result(ok_ty, _) => {
             let ok_bytes = encode_async_ok_value(ok_ty, &quote!(__scarf_ok));
             let err_bytes = encode_wire_vec(&quote!(__scarf_err));
             quote! {
-                match #invoke {
-                    Ok(__scarf_ok) => {
-                        let __scarf_payload = #ok_bytes;
-                        ::scarf::__private::callback::complete_async(
-                            __scarf_cb,
-                            ::scarf::__private::STATUS_OK,
-                            &__scarf_payload,
-                        );
-                    }
-                    Err(__scarf_err) => {
-                        let __scarf_payload = #err_bytes;
-                        ::scarf::__private::callback::complete_async(
-                            __scarf_cb,
-                            ::scarf::__private::STATUS_ERR,
-                            &__scarf_payload,
-                        );
-                    }
+                match #invoke.await {
+                    Ok(__scarf_ok) => ::scarf::__private::future::FutureResult::ok(#ok_bytes),
+                    Err(__scarf_err) => ::scarf::__private::future::FutureResult::err(#err_bytes),
                 }
             }
         }
         other => {
             let ok_bytes = encode_async_ok_value(other, &quote!(__scarf_res));
             quote! {
-                let __scarf_res = #invoke;
-                let __scarf_payload = #ok_bytes;
-                ::scarf::__private::callback::complete_async(
-                    __scarf_cb,
-                    ::scarf::__private::STATUS_OK,
-                    &__scarf_payload,
-                );
+                let __scarf_res = #invoke.await;
+                ::scarf::__private::future::FutureResult::ok(#ok_bytes)
             }
         }
     }

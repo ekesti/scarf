@@ -599,7 +599,7 @@ fn emit_marshal_args(out: &mut String, f: &FuncDef) -> (usize, Vec<String>) {
             TypeRef::StrRef => {
                 ln!(
                     out,
-                    "\tframe.Args[{arg_idx}] = uintptr(unsafe.Pointer(unsafe.StringData({pname})))"
+                    "\tframe.Args[{arg_idx}] = scarf.Ptr(unsafe.Pointer(unsafe.StringData({pname})))"
                 );
                 ln!(out, "\tframe.Args[{}] = uintptr(len({pname}))", arg_idx + 1);
                 keep_alives.push(pname);
@@ -611,7 +611,7 @@ fn emit_marshal_args(out: &mut String, f: &FuncDef) -> (usize, Vec<String>) {
             | TypeRef::PodSliceMutRef(_) => {
                 ln!(
                     out,
-                    "\tframe.Args[{arg_idx}] = uintptr(unsafe.Pointer(unsafe.SliceData({pname})))"
+                    "\tframe.Args[{arg_idx}] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData({pname})))"
                 );
                 ln!(out, "\tframe.Args[{}] = uintptr(len({pname}))", arg_idx + 1);
                 keep_alives.push(pname);
@@ -652,7 +652,7 @@ fn emit_marshal_args(out: &mut String, f: &FuncDef) -> (usize, Vec<String>) {
         ln!(out, "\twireBytes := w.Bytes()");
         ln!(
             out,
-            "\tframe.Args[{arg_idx}] = uintptr(unsafe.Pointer(unsafe.SliceData(wireBytes)))"
+            "\tframe.Args[{arg_idx}] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(wireBytes)))"
         );
         ln!(
             out,
@@ -726,7 +726,7 @@ fn emit_sync_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>) {
             let zero_ret = result_zero_prefix(ok_ty);
             ln!(out, "\tswitch status {{");
             ln!(out, "\tcase scarf.StatusOK:");
-            emit_ok_decode(out, ok_ty, &lib_expr, &zero_ret, false);
+            emit_ok_decode(out, ok_ty, &lib_expr, &zero_ret, "frame.OutBuf");
             ln!(out, "\tcase scarf.StatusErr:");
             ln!(out, "\t\tdefer {lib_expr}.base.FreeBuf(frame.OutBuf)");
             ln!(out, "\t\tr := scarf.NewWireReader(frame.OutBuf.Bytes())");
@@ -780,9 +780,7 @@ fn emit_async_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>) 
     let (recv_decl, lib_expr, method_name) = func_signature_parts(f, receiver);
     let mut param_decls = vec!["ctx context.Context".to_string()];
     for p in &f.params {
-        if !matches!(p.ty, TypeRef::CancelToken) {
-            param_decls.push(format!("{} {}", go_param_name(&p.name), go_type(&p.ty)));
-        }
+        param_decls.push(format!("{} {}", go_param_name(&p.name), go_type(&p.ty)));
     }
 
     let (ok_ty, err_ty) = match &f.ret {
@@ -807,38 +805,14 @@ fn emit_async_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>) 
     let closed_stmt = format!("return {zero_ret}scarf.ErrClosedHandle");
     emit_borrow_handles(out, f, &closed_stmt, &closed_stmt);
 
-    let abandon_fn = match ok_ty {
-        TypeRef::OwnedBytes => format!(
-            "func(st uintptr, payload []byte) {{ if st == scarf.StatusOK {{ if buf, err := scarf.DecodeOwnedBuf(payload); err == nil {{ {lib_expr}.base.FreeBuf(buf) }} }} }}"
-        ),
-        TypeRef::Object(obj_name) => {
-            let oname = to_pascal(obj_name);
-            format!(
-                "func(st uintptr, payload []byte) {{ if st == scarf.StatusOK {{ if raw, err := scarf.NewWireReader(payload).ReadU64(); err == nil && raw != 0 {{ new{oname}({lib_expr}, raw).Close() }} }} }}"
-            )
-        }
-        _ => "nil".to_string(),
-    };
-    ln!(
-        out,
-        "\tasyncCBID, waiter := scarf.RegisterAsyncWaiter({abandon_fn})"
-    );
-
     ln!(out, "\tframe := scarf.AcquireFrame()");
     let (mut arg_idx, keep_alives) = emit_marshal_args(out, f);
 
-    ln!(out, "\tframe.Args[{arg_idx}] = uintptr(asyncCBID)");
+    ln!(
+        out,
+        "\tframe.Args[{arg_idx}] = uintptr(unsafe.Pointer(&frame.Ret))"
+    );
     arg_idx += 1;
-
-    if f.has_cancel_token() {
-        ln!(out, "\tvar cancelHandle uint64");
-        ln!(
-            out,
-            "\tframe.Args[{arg_idx}] = uintptr(unsafe.Pointer(&cancelHandle))"
-        );
-        arg_idx += 1;
-    }
-
     ln!(
         out,
         "\tframe.Args[{arg_idx}] = uintptr(unsafe.Pointer(&frame.OutBuf))"
@@ -853,49 +827,44 @@ fn emit_async_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>) 
     for v in &keep_alives {
         ln!(out, "\truntime.KeepAlive({v})");
     }
+    ln!(out, "\tfutHandle := uint64(frame.Ret)");
     ln!(out, "\tstartErrBuf := frame.OutBuf");
     ln!(out, "\tscarf.ReleaseFrame(frame)");
 
-    if f.has_cancel_token() {
-        ln!(out, "\tdefer {lib_expr}.base.DropCancelToken(cancelHandle)");
-    }
-
     ln!(out, "\tif startStatus == scarf.StatusPanic {{");
-    ln!(out, "\t\tscarf.UnregisterCallback(asyncCBID)");
     ln!(
         out,
         "\t\treturn {zero_ret}{lib_expr}.base.TakePanic(startErrBuf)"
     );
     ln!(out, "\t}}");
 
-    ln!(out, "\tvar res scarf.AsyncResult");
-    ln!(out, "\tselect {{");
-    ln!(out, "\tcase res = <-waiter.C():");
-    ln!(out, "\tcase <-ctx.Done():");
-    if f.has_cancel_token() {
-        ln!(out, "\t\t{lib_expr}.base.CancelToken(cancelHandle)");
-    }
-    ln!(out, "\t\twaiter.Abandon()");
-    ln!(out, "\t\treturn {zero_ret}ctx.Err()");
+    ln!(
+        out,
+        "\tstatus, outBuf, err := {lib_expr}.base.AwaitFuture(ctx, futHandle)"
+    );
+    ln!(out, "\tif err != nil {{");
+    ln!(out, "\t\treturn {zero_ret}err");
     ln!(out, "\t}}");
 
-    ln!(out, "\tswitch res.Status {{");
+    ln!(out, "\tswitch status {{");
     ln!(out, "\tcase scarf.StatusOK:");
-    emit_ok_decode(out, ok_ty, &lib_expr, &zero_ret, true);
+    emit_ok_decode(out, ok_ty, &lib_expr, &zero_ret, "outBuf");
     if let Some(et) = err_ty {
         ln!(out, "\tcase scarf.StatusErr:");
-        ln!(out, "\t\tr := scarf.NewWireReader(res.Payload)");
+        ln!(out, "\t\tdefer {lib_expr}.base.FreeBuf(outBuf)");
+        ln!(out, "\t\tr := scarf.NewWireReader(outBuf.Bytes())");
         emit_error_decode(out, et, &zero_ret);
     }
     ln!(out, "\tcase scarf.StatusPanic:");
     ln!(
         out,
-        "\t\treturn {zero_ret}&scarf.PanicError{{Message: string(res.Payload)}}"
+        "\t\treturn {zero_ret}{lib_expr}.base.TakePanic(outBuf)"
     );
     ln!(out, "\tdefault:");
+    ln!(out, "\t\tdefer {lib_expr}.base.FreeBuf(outBuf)");
     ln!(
         out,
-        "\t\treturn {zero_ret}scarf.UnexpectedStatusError(res.Status)"
+        "\t\treturn {zero_ret}scarf.UnexpectedStatusError(status)"
     );
     ln!(out, "\t}}");
     ln!(out, "}}\n");
@@ -906,40 +875,27 @@ fn emit_ok_decode(
     ok_ty: &TypeRef,
     lib_expr: &str,
     zero_ret: &str,
-    is_async: bool,
+    buf_expr: &str,
 ) {
     match ok_ty {
         TypeRef::Unit => ln!(out, "\t\treturn nil"),
-        TypeRef::OwnedBytes if is_async => {
-            ln!(out, "\t\tbuf, err := scarf.DecodeOwnedBuf(res.Payload)");
-            ln!(out, "\t\tif err != nil {{ return nil, err }}");
-            ln!(out, "\t\treturn {lib_expr}.base.TakeOwnedBytes(buf), nil");
-        }
         TypeRef::OwnedBytes => {
             ln!(
                 out,
-                "\t\treturn {lib_expr}.base.TakeOwnedBytes(frame.OutBuf), nil"
+                "\t\treturn {lib_expr}.base.TakeOwnedBytes({buf_expr}), nil"
             );
         }
         TypeRef::Object(obj_name) => {
             let oname = to_pascal(obj_name);
-            if !is_async {
-                ln!(out, "\t\tdefer {lib_expr}.base.FreeBuf(frame.OutBuf)");
-                ln!(out, "\t\tr := scarf.NewWireReader(frame.OutBuf.Bytes())");
-            } else {
-                ln!(out, "\t\tr := scarf.NewWireReader(res.Payload)");
-            }
+            ln!(out, "\t\tdefer {lib_expr}.base.FreeBuf({buf_expr})");
+            ln!(out, "\t\tr := scarf.NewWireReader({buf_expr}.Bytes())");
             ln!(out, "\t\traw, err := r.ReadU64()");
             ln!(out, "\t\tif err != nil {{ return nil, err }}");
             ln!(out, "\t\treturn new{oname}({lib_expr}, raw), nil");
         }
         _ => {
-            if !is_async {
-                ln!(out, "\t\tdefer {lib_expr}.base.FreeBuf(frame.OutBuf)");
-                ln!(out, "\t\tr := scarf.NewWireReader(frame.OutBuf.Bytes())");
-            } else {
-                ln!(out, "\t\tr := scarf.NewWireReader(res.Payload)");
-            }
+            ln!(out, "\t\tdefer {lib_expr}.base.FreeBuf({buf_expr})");
+            ln!(out, "\t\tr := scarf.NewWireReader({buf_expr}.Bytes())");
             ln!(out, "\t\tvar out {}", go_type(ok_ty));
             ln!(out, "\t\tvar err error");
             emit_wire_decode(out, ok_ty, "out", "\t\t", DecodeFail::Return(zero_ret));
@@ -1176,7 +1132,6 @@ fn go_type(ty: &TypeRef) -> String {
         | TypeRef::CallbackRef(n)
         | TypeRef::CallbackOwned(n) => to_pascal(n),
         TypeRef::Object(n) | TypeRef::ObjectRef(n) => format!("*{}", to_pascal(n)),
-        TypeRef::CancelToken => unreachable!("CancelToken is mapped to context.Context"),
         TypeRef::Result(..) => unreachable!("Result handled by go_return_decl"),
     }
 }
@@ -1231,7 +1186,8 @@ fn go_param_name(s: &str) -> String {
     match camel.as_str() {
         "type" | "func" | "map" | "chan" | "range" | "select" | "interface" | "struct"
         | "package" | "import" | "var" | "const" | "go" | "defer" | "return" | "len" | "cap"
-        | "err" | "frame" | "w" | "r" | "l" | "o" | "ctx" | "res" | "waiter" | "scarf" => {
+        | "err" | "frame" | "w" | "r" | "l" | "o" | "ctx" | "res" | "outBuf" | "futHandle"
+        | "status" | "scarf" => {
             format!("{camel}Arg")
         }
         _ => camel,

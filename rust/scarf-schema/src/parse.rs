@@ -16,7 +16,7 @@ pub enum ScarfAttr {
     Record,
     Object,
     Callback,
-    Export { is_async: bool },
+    Export,
 }
 
 pub fn is_scarf_attr(attr: &Attribute) -> bool {
@@ -31,7 +31,7 @@ pub fn parse_scarf_attr(attrs: &[Attribute]) -> Result<Option<ScarfAttr>, Schema
         }
         let Meta::List(list) = &a.meta else {
             return Err(SchemaError::new(
-                "#[scarf(...)] requires an option: pod, record, object, callback, export, or export(async)",
+                "#[scarf(...)] requires an option: pod, record, object, callback, or export",
             ));
         };
         let nested: Meta = syn::parse2(list.tokens.clone())
@@ -41,16 +41,11 @@ pub fn parse_scarf_attr(attrs: &[Attribute]) -> Result<Option<ScarfAttr>, Schema
             Meta::Path(p) if p.is_ident("record") => ScarfAttr::Record,
             Meta::Path(p) if p.is_ident("object") => ScarfAttr::Object,
             Meta::Path(p) if p.is_ident("callback") => ScarfAttr::Callback,
-            Meta::Path(p) if p.is_ident("export") => ScarfAttr::Export { is_async: false },
+            Meta::Path(p) if p.is_ident("export") => ScarfAttr::Export,
             Meta::List(inner) if inner.path.is_ident("export") => {
-                let s = inner.tokens.to_string();
-                if s.trim() == "async" {
-                    ScarfAttr::Export { is_async: true }
-                } else {
-                    return Err(SchemaError::new(format!(
-                        "unsupported #[scarf(export({s}))] option (expected `async`)"
-                    )));
-                }
+                return Err(SchemaError::new(
+                    "use standard Rust `async fn` with `#[scarf(export)]` instead of `#[scarf(export(...))]`",
+                ));
             }
             _ => {
                 return Err(SchemaError::new(format!(
@@ -129,7 +124,7 @@ pub fn parse_bridge_mod(item_mod: &ItemMod) -> Result<Schema, SchemaError> {
                 None => {}
             },
             Item::Enum(e) => match parse_scarf_attr(&e.attrs)? {
-                Some(ScarfAttr::Export { is_async: false }) => {
+                Some(ScarfAttr::Export) => {
                     type_ctx.enums.insert(e.ident.to_string());
                 }
                 Some(other) => {
@@ -175,10 +170,7 @@ pub fn parse_bridge_mod(item_mod: &ItemMod) -> Result<Schema, SchemaError> {
                 _ => {}
             },
             Item::Enum(e) => {
-                if matches!(
-                    parse_scarf_attr(&e.attrs)?,
-                    Some(ScarfAttr::Export { is_async: false })
-                ) {
+                if matches!(parse_scarf_attr(&e.attrs)?, Some(ScarfAttr::Export)) {
                     enums.push(parse_enum(e, &type_ctx)?);
                 }
             }
@@ -188,8 +180,8 @@ pub fn parse_bridge_mod(item_mod: &ItemMod) -> Result<Schema, SchemaError> {
                 }
             }
             Item::Fn(f) => match parse_scarf_attr(&f.attrs)? {
-                Some(ScarfAttr::Export { is_async }) => {
-                    functions.push(parse_sig(&f.sig, None, is_async, &type_ctx)?);
+                Some(ScarfAttr::Export) => {
+                    functions.push(parse_sig(&f.sig, None, &type_ctx)?);
                 }
                 Some(other) => {
                     return Err(SchemaError::new(format!(
@@ -377,8 +369,8 @@ fn parse_impl(
     for item in &imp.items {
         if let ImplItem::Fn(m) = item {
             match parse_scarf_attr(&m.attrs)? {
-                Some(ScarfAttr::Export { is_async }) => {
-                    let func = parse_sig(&m.sig, Some(&owner_name), is_async, ctx)?;
+                Some(ScarfAttr::Export) => {
+                    let func = parse_sig(&m.sig, Some(&owner_name), ctx)?;
                     obj.methods.push(func);
                 }
                 Some(other) => {
@@ -398,15 +390,9 @@ fn parse_impl(
 fn parse_sig(
     sig: &syn::Signature,
     owner: Option<&str>,
-    is_async: bool,
     ctx: &TypeContext,
 ) -> Result<FuncDef, SchemaError> {
-    if sig.asyncness.is_some() {
-        return Err(SchemaError::new(format!(
-            "use #[scarf(export(async))] on a regular fn `{}` instead of `async fn`",
-            sig.ident
-        )));
-    }
+    let is_async = sig.asyncness.is_some();
     let mut has_self = false;
     let mut params = Vec::new();
     for input in &sig.inputs {
@@ -537,7 +523,6 @@ fn parse_type(
                 "f64" => Ok(TypeRef::Scalar(ScalarKind::F64)),
                 "String" => Ok(TypeRef::String),
                 "OwnedBytes" => Ok(TypeRef::OwnedBytes),
-                "CancelToken" => Ok(TypeRef::CancelToken),
                 "Box" => {
                     let arg = single_type_arg(&seg.arguments, "Box")?;
                     let Type::TraitObject(to) = arg else {
@@ -673,8 +658,8 @@ mod tests {
                     fn on_tick(&self, n: u32, label: &str) -> bool;
                 }
 
-                #[scarf(export(async))]
-                pub fn run_job(n: u32, listener: Box<dyn Listener>, cancel: CancelToken) -> Result<u32, String> {
+                #[scarf(export)]
+                pub async fn run_job(n: u32, listener: Box<dyn Listener>) -> Result<u32, String> {
                     Ok(n)
                 }
             }
@@ -684,7 +669,6 @@ mod tests {
         assert_eq!(s1.hash(), s2.hash());
         assert_eq!(s1.callbacks.len(), 1);
         assert!(s1.functions[0].is_async);
-        assert!(s1.functions[0].has_cancel_token());
     }
 
     #[test]
@@ -692,8 +676,8 @@ mod tests {
         let src = r#"
             #[scarf::bridge]
             pub mod bad {
-                #[scarf(export(async))]
-                pub fn bad_async(data: &[u8]) -> u64 { 0 }
+                #[scarf(export)]
+                pub async fn bad_async(data: &[u8]) -> u64 { 0 }
             }
         "#;
         assert!(parse_source_file(src).is_err());

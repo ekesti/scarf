@@ -2,9 +2,25 @@ package runtime
 
 import (
 	"sync"
+	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
+
+var (
+	neverEscape bool
+	escapeSink  unsafe.Pointer
+)
+
+// Ptr converts a Go pointer to uintptr while telling Go's escape analysis that
+// the pointee escapes, preventing goroutine stack growth from relocating it
+// before purego.SyscallN reads the uintptr from CallFrame.Args.
+func Ptr(p unsafe.Pointer) uintptr {
+	if neverEscape {
+		escapeSink = p
+	}
+	return uintptr(p)
+}
 
 const maxSyscallArgs = 32
 
@@ -47,15 +63,6 @@ func call1(fn, a0 uintptr) uintptr {
 	f := AcquireFrame()
 	f.Args[0] = a0
 	r := Call(fn, f.Args[:1])
-	ReleaseFrame(f)
-	return r
-}
-
-func call2(fn, a0, a1 uintptr) uintptr {
-	f := AcquireFrame()
-	f.Args[0] = a0
-	f.Args[1] = a1
-	r := Call(fn, f.Args[:2])
 	ReleaseFrame(f)
 	return r
 }

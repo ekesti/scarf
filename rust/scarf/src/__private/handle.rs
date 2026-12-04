@@ -6,11 +6,6 @@ pub fn into_handle<T>(val: T) -> u64 {
     Arc::into_raw(Arc::new(val)) as usize as u64
 }
 
-/// Transfers an existing `Arc<T>` into an opaque 64-bit handle.
-pub fn arc_into_handle<T>(val: Arc<T>) -> u64 {
-    Arc::into_raw(val) as usize as u64
-}
-
 /// Borrows `&T` from an opaque handle for the duration of a synchronous FFI
 /// call.
 ///

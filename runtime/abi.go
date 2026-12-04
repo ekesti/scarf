@@ -8,9 +8,10 @@ import (
 )
 
 const (
-	StatusOK    uintptr = 0
-	StatusErr   uintptr = 1
-	StatusPanic uintptr = 2
+	StatusOK      uintptr = 0
+	StatusErr     uintptr = 1
+	StatusPanic   uintptr = 2
+	StatusPending uintptr = 3
 )
 
 var (
@@ -53,25 +54,6 @@ func (b Buf) Bytes() []byte {
 		return nil
 	}
 	return unsafe.Slice((*byte)(foreignPtr(b.Ptr)), b.Len)
-}
-
-// DecodeOwnedBuf decodes a wire-encoded (ptr, len, cap) triple returned by an
-// async Rust function returning OwnedBytes.
-func DecodeOwnedBuf(payload []byte) (Buf, error) {
-	r := NewWireReader(payload)
-	ptr, err := r.ReadU64()
-	if err != nil {
-		return Buf{}, err
-	}
-	n, err := r.ReadU64()
-	if err != nil {
-		return Buf{}, err
-	}
-	c, err := r.ReadU64()
-	if err != nil {
-		return Buf{}, err
-	}
-	return Buf{Ptr: uintptr(ptr), Len: uintptr(n), Cap: uintptr(c)}, nil
 }
 
 // ABIInfo matches Rust's `#[repr(C)] pub struct AbiInfo`.
