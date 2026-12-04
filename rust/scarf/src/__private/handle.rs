@@ -1,3 +1,4 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 /// Transfers ownership of `val` into an opaque 64-bit handle backed by
@@ -37,8 +38,8 @@ pub unsafe fn clone_handle<T>(handle: u64) -> Arc<T> {
 /// twice.
 pub unsafe fn drop_handle<T>(handle: u64) {
     if handle != 0 {
-        unsafe {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             drop(Arc::from_raw(handle as usize as *const T));
-        }
+        }));
     }
 }

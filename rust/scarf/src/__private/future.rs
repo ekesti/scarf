@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -122,8 +123,10 @@ pub unsafe fn poll_future_handle(handle: usize, wake_cb_id: u64, out_buf: *mut S
 /// must not be dropped more than once.
 pub unsafe fn drop_future_handle(handle: usize) {
     if handle != 0 {
-        let boxed = unsafe { Box::from_raw(handle as *mut ScarfFuture) };
-        boxed.waker.wake_cb_id.store(0, Ordering::Release);
-        drop(boxed);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let boxed = unsafe { Box::from_raw(handle as *mut ScarfFuture) };
+            boxed.waker.wake_cb_id.store(0, Ordering::Release);
+            drop(boxed);
+        }));
     }
 }

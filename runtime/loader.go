@@ -383,6 +383,11 @@ func extractEmbeddedLib(data []byte, filename, cacheDir string) (string, error) 
 		return "", fmt.Errorf("scarf: close temp lib: %w", err)
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
+		// Another process may have extracted (or loaded on Windows) the exact
+		// same content concurrently. Reuse it if its digest matches.
+		if verifyFileSHA256(targetPath, hexSum) == nil {
+			return targetPath, nil
+		}
 		return "", fmt.Errorf("scarf: install cached lib: %w", err)
 	}
 	cleanupTmp = false
