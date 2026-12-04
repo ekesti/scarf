@@ -17,6 +17,7 @@ fn parse_args() -> Result<GenerateOptions, String> {
     let mut out_dir = None;
     let mut pkg = None;
     let mut lib_name = None;
+    let mut module = None;
     let mut runtime_import = DEFAULT_RUNTIME_IMPORT.to_string();
     let mut gofmt = true;
 
@@ -27,6 +28,7 @@ fn parse_args() -> Result<GenerateOptions, String> {
             "--out" | "-o" => out_dir = it.next().map(PathBuf::from),
             "--pkg" | "-p" => pkg = it.next(),
             "--lib" | "-l" => lib_name = it.next(),
+            "--module" | "-m" => module = it.next(),
             "--runtime-import" => {
                 runtime_import = it
                     .next()
@@ -35,7 +37,7 @@ fn parse_args() -> Result<GenerateOptions, String> {
             "--no-gofmt" => gofmt = false,
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: scarf --input <lib.rs> --out <dir> --pkg <go_pkg> [--lib <name>] [--runtime-import <import>] [--no-gofmt]"
+                    "Usage: scarf --input <lib.rs> --out <dir> --pkg <go_pkg> [--lib <name>] [--module <mod>] [--runtime-import <import>] [--no-gofmt]"
                 );
                 process::exit(0);
             }
@@ -53,6 +55,7 @@ fn parse_args() -> Result<GenerateOptions, String> {
         out_dir,
         pkg,
         lib_name,
+        module,
         runtime_import,
         gofmt,
     })

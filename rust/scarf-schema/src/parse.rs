@@ -1,5 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use proc_macro2::Span;
+use syn::spanned::Spanned;
 use syn::{
     Attribute, Fields, FnArg, GenericArgument, ImplItem, Item, ItemEnum, ItemImpl, ItemMod,
     ItemStruct, ItemTrait, Meta, Pat, PathArguments, ReturnType, TraitItem, Type, TypeParamBound,
@@ -7,7 +9,8 @@ use syn::{
 
 use crate::{
     CallbackDef, CallbackMethodDef, EnumDef, FieldDef, FuncDef, ObjectDef, ParamDef, PodStruct,
-    RecordStruct, ScalarKind, Schema, SchemaError, TypeRef, VariantDef, VariantKind, validate,
+    RecordStruct, ScalarKind, Schema, SchemaError, TypeRef, VariantDef, VariantKind,
+    validate_with_spans,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,12 +33,14 @@ pub fn parse_scarf_attr(attrs: &[Attribute]) -> Result<Option<ScarfAttr>, Schema
             continue;
         }
         let Meta::List(list) = &a.meta else {
-            return Err(SchemaError::new(
+            return Err(SchemaError::spanned(
+                a,
                 "#[scarf(...)] requires an option: pod, record, object, callback, or export",
             ));
         };
-        let nested: Meta = syn::parse2(list.tokens.clone())
-            .map_err(|e| SchemaError::new(format!("invalid #[scarf(...)] attribute: {e}")))?;
+        let nested: Meta = syn::parse2(list.tokens.clone()).map_err(|e| {
+            SchemaError::spanned(a, format!("invalid #[scarf(...)] attribute: {e}"))
+        })?;
         let parsed = match nested {
             Meta::Path(p) if p.is_ident("pod") => ScarfAttr::Pod,
             Meta::Path(p) if p.is_ident("record") => ScarfAttr::Record,
@@ -43,19 +48,21 @@ pub fn parse_scarf_attr(attrs: &[Attribute]) -> Result<Option<ScarfAttr>, Schema
             Meta::Path(p) if p.is_ident("callback") => ScarfAttr::Callback,
             Meta::Path(p) if p.is_ident("export") => ScarfAttr::Export,
             Meta::List(inner) if inner.path.is_ident("export") => {
-                return Err(SchemaError::new(
+                return Err(SchemaError::spanned(
+                    a,
                     "use standard Rust `async fn` with `#[scarf(export)]` instead of `#[scarf(export(...))]`",
                 ));
             }
             _ => {
-                return Err(SchemaError::new(format!(
-                    "unsupported #[scarf({})] option",
-                    list.tokens
-                )));
+                return Err(SchemaError::spanned(
+                    a,
+                    format!("unsupported #[scarf({})] option", list.tokens),
+                ));
             }
         };
         if found.is_some() {
-            return Err(SchemaError::new(
+            return Err(SchemaError::spanned(
+                a,
                 "at most one #[scarf(...)] attribute is allowed per item",
             ));
         }
@@ -72,26 +79,51 @@ pub fn is_bridge_attr(attr: &Attribute) -> bool {
         .is_some_and(|seg| seg.ident == "bridge")
 }
 
-/// Parses a Rust source file containing a `#[scarf::bridge] pub mod ... { ...
-/// }` item.
+/// Parses a Rust source file containing a single `#[scarf::bridge]` module.
 pub fn parse_source_file(src: &str) -> Result<Schema, SchemaError> {
+    parse_source_file_module(src, None)
+}
+
+/// Parses a Rust source file containing one or more `#[scarf::bridge]` modules,
+/// optionally selecting a specific module by name.
+pub fn parse_source_file_module(src: &str, module: Option<&str>) -> Result<Schema, SchemaError> {
     let file =
         syn::parse_file(src).map_err(|e| SchemaError::new(format!("parse rust file: {e}")))?;
-    let mut found = None;
-    for item in file.items {
-        if let Item::Mod(m) = item
-            && m.attrs.iter().any(is_bridge_attr)
-        {
-            if found.is_some() {
-                return Err(SchemaError::new(
-                    "multiple #[bridge] modules in one file are not supported",
-                ));
-            }
-            found = Some(m);
-        }
+    let mods: Vec<ItemMod> = file
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Mod(m) if m.attrs.iter().any(is_bridge_attr) => Some(m),
+            _ => None,
+        })
+        .collect();
+
+    if mods.is_empty() {
+        return Err(SchemaError::new(
+            "no #[bridge] module found in Rust source file",
+        ));
     }
-    let item_mod =
-        found.ok_or_else(|| SchemaError::new("no #[bridge] module found in Rust source file"))?;
+
+    let item_mod = match module {
+        Some(target) => mods
+            .into_iter()
+            .find(|m| m.ident == target)
+            .ok_or_else(|| {
+                SchemaError::new(format!(
+                    "no #[bridge] module named `{target}` found in Rust source file"
+                ))
+            })?,
+        None => {
+            if mods.len() > 1 {
+                let names: Vec<String> = mods.iter().map(|m| m.ident.to_string()).collect();
+                return Err(SchemaError::new(format!(
+                    "multiple #[bridge] modules found ({}); specify --module <name>",
+                    names.join(", ")
+                )));
+            }
+            mods.into_iter().next().unwrap()
+        }
+    };
 
     parse_bridge_mod(&item_mod)
 }
@@ -99,51 +131,77 @@ pub fn parse_source_file(src: &str) -> Result<Schema, SchemaError> {
 /// Parses an inline `mod` block annotated with `#[scarf::bridge]`.
 pub fn parse_bridge_mod(item_mod: &ItemMod) -> Result<Schema, SchemaError> {
     let (_, items) = item_mod.content.as_ref().ok_or_else(|| {
-        SchemaError::new("#[bridge] must be applied to an inline module `mod name { ... }`")
+        SchemaError::spanned(
+            &item_mod.ident,
+            "#[bridge] must be applied to an inline module `mod name { ... }`",
+        )
     })?;
 
+    let mod_name = item_mod.ident.to_string();
     let mut type_ctx = TypeContext::default();
+    let mut spans: BTreeMap<String, Span> = BTreeMap::new();
     for item in items {
         match item {
             Item::Struct(s) => match parse_scarf_attr(&s.attrs)? {
                 Some(ScarfAttr::Pod) => {
                     type_ctx.pods.insert(s.ident.to_string());
+                    spans
+                        .entry(s.ident.to_string())
+                        .or_insert_with(|| s.ident.span());
                 }
                 Some(ScarfAttr::Record) => {
                     type_ctx.records.insert(s.ident.to_string());
+                    spans
+                        .entry(s.ident.to_string())
+                        .or_insert_with(|| s.ident.span());
                 }
                 Some(ScarfAttr::Object) => {
                     type_ctx.objects.insert(s.ident.to_string());
+                    spans
+                        .entry(s.ident.to_string())
+                        .or_insert_with(|| s.ident.span());
                 }
                 Some(other) => {
-                    return Err(SchemaError::new(format!(
-                        "unsupported attribute {other:?} on struct {}",
-                        s.ident
-                    )));
+                    return Err(SchemaError::spanned(
+                        &s.ident,
+                        format!("unsupported attribute {other:?} on struct {}", s.ident),
+                    ));
                 }
                 None => {}
             },
             Item::Enum(e) => match parse_scarf_attr(&e.attrs)? {
                 Some(ScarfAttr::Export) => {
                     type_ctx.enums.insert(e.ident.to_string());
+                    spans
+                        .entry(e.ident.to_string())
+                        .or_insert_with(|| e.ident.span());
                 }
                 Some(other) => {
-                    return Err(SchemaError::new(format!(
-                        "unsupported attribute {other:?} on enum {} (use #[scarf(export)])",
-                        e.ident
-                    )));
+                    return Err(SchemaError::spanned(
+                        &e.ident,
+                        format!(
+                            "unsupported attribute {other:?} on enum {} (use #[scarf(export)])",
+                            e.ident
+                        ),
+                    ));
                 }
                 None => {}
             },
             Item::Trait(tr) => match parse_scarf_attr(&tr.attrs)? {
                 Some(ScarfAttr::Callback) => {
                     type_ctx.callbacks.insert(tr.ident.to_string());
+                    spans
+                        .entry(tr.ident.to_string())
+                        .or_insert_with(|| tr.ident.span());
                 }
                 Some(other) => {
-                    return Err(SchemaError::new(format!(
-                        "unsupported attribute {other:?} on trait {} (use #[scarf(callback)])",
-                        tr.ident
-                    )));
+                    return Err(SchemaError::spanned(
+                        &tr.ident,
+                        format!(
+                            "unsupported attribute {other:?} on trait {} (use #[scarf(callback)])",
+                            tr.ident
+                        ),
+                    ));
                 }
                 None => {}
             },
@@ -176,30 +234,30 @@ pub fn parse_bridge_mod(item_mod: &ItemMod) -> Result<Schema, SchemaError> {
             }
             Item::Trait(tr) => {
                 if matches!(parse_scarf_attr(&tr.attrs)?, Some(ScarfAttr::Callback)) {
-                    callbacks.push(parse_callback_trait(tr, &type_ctx)?);
+                    callbacks.push(parse_callback_trait(tr, &type_ctx, &mut spans)?);
                 }
             }
             Item::Fn(f) => match parse_scarf_attr(&f.attrs)? {
                 Some(ScarfAttr::Export) => {
-                    functions.push(parse_sig(&f.sig, None, &type_ctx)?);
+                    functions.push(parse_sig(&f.sig, &mod_name, None, &type_ctx, &mut spans)?);
                 }
                 Some(other) => {
-                    return Err(SchemaError::new(format!(
-                        "unsupported attribute {other:?} on fn {}",
-                        f.sig.ident
-                    )));
+                    return Err(SchemaError::spanned(
+                        &f.sig.ident,
+                        format!("unsupported attribute {other:?} on fn {}", f.sig.ident),
+                    ));
                 }
                 None => {}
             },
             Item::Impl(imp) => {
-                parse_impl(imp, &mut objects, &type_ctx)?;
+                parse_impl(imp, &mod_name, &mut objects, &type_ctx, &mut spans)?;
             }
             _ => {}
         }
     }
 
     let schema = Schema {
-        module_name: item_mod.ident.to_string(),
+        module_name: mod_name,
         pods,
         records,
         enums,
@@ -207,7 +265,7 @@ pub fn parse_bridge_mod(item_mod: &ItemMod) -> Result<Schema, SchemaError> {
         callbacks,
         functions,
     };
-    validate(&schema)?;
+    validate_with_spans(&schema, &spans)?;
 
     Ok(schema)
 }
@@ -227,14 +285,17 @@ fn parse_named_fields(
     owner: &str,
 ) -> Result<Vec<FieldDef>, SchemaError> {
     let Fields::Named(named) = fields else {
-        return Err(SchemaError::new(format!("{owner} must use named fields")));
+        return Err(SchemaError::spanned(
+            fields,
+            format!("{owner} must use named fields"),
+        ));
     };
     let mut out = Vec::with_capacity(named.named.len());
     for f in &named.named {
         let name = f
             .ident
             .as_ref()
-            .ok_or_else(|| SchemaError::new(format!("unnamed field in {owner}")))?
+            .ok_or_else(|| SchemaError::spanned(f, format!("unnamed field in {owner}")))?
             .to_string();
         let ty = parse_type(&f.ty, None, ctx)?;
         out.push(FieldDef { name, ty });
@@ -266,9 +327,10 @@ fn parse_enum(e: &ItemEnum, ctx: &TypeContext) -> Result<EnumDef, SchemaError> {
             Fields::Unit => VariantKind::Unit,
             Fields::Unnamed(u) => {
                 if u.unnamed.len() != 1 {
-                    return Err(SchemaError::new(format!(
-                        "enum {name}::{vname} tuple variant must have exactly 1 field"
-                    )));
+                    return Err(SchemaError::spanned(
+                        v,
+                        format!("enum {name}::{vname} tuple variant must have exactly 1 field"),
+                    ));
                 }
                 let ty = parse_type(&u.unnamed[0].ty, None, ctx)?;
                 VariantKind::Tuple(ty)
@@ -284,31 +346,43 @@ fn parse_enum(e: &ItemEnum, ctx: &TypeContext) -> Result<EnumDef, SchemaError> {
     Ok(EnumDef { name, variants })
 }
 
-fn parse_callback_trait(tr: &ItemTrait, ctx: &TypeContext) -> Result<CallbackDef, SchemaError> {
+fn parse_callback_trait(
+    tr: &ItemTrait,
+    ctx: &TypeContext,
+    spans: &mut BTreeMap<String, Span>,
+) -> Result<CallbackDef, SchemaError> {
     let name = tr.ident.to_string();
     let mut methods = Vec::new();
     for item in &tr.items {
         let TraitItem::Fn(m) = item else {
-            return Err(SchemaError::new(format!(
-                "#[scarf(callback)] trait {name} may only contain methods"
-            )));
+            return Err(SchemaError::spanned(
+                item,
+                format!("#[scarf(callback)] trait {name} may only contain methods"),
+            ));
         };
         if m.sig.asyncness.is_some() {
-            return Err(SchemaError::new(format!(
-                "#[scarf(callback)] method {name}::{} cannot be async",
-                m.sig.ident
-            )));
+            return Err(SchemaError::spanned(
+                &m.sig.ident,
+                format!(
+                    "#[scarf(callback)] method {name}::{} cannot be async",
+                    m.sig.ident
+                ),
+            ));
         }
+        spans.insert(format!("cb::{name}::{}", m.sig.ident), m.sig.ident.span());
         let mut saw_self = false;
         let mut params = Vec::new();
         for input in &m.sig.inputs {
             match input {
                 FnArg::Receiver(r) => {
                     if r.reference.is_none() || r.mutability.is_some() {
-                        return Err(SchemaError::new(format!(
-                            "#[scarf(callback)] method {name}::{} must take `&self`",
-                            m.sig.ident
-                        )));
+                        return Err(SchemaError::spanned(
+                            r,
+                            format!(
+                                "#[scarf(callback)] method {name}::{} must take `&self`",
+                                m.sig.ident
+                            ),
+                        ));
                     }
                     saw_self = true;
                 }
@@ -316,10 +390,13 @@ fn parse_callback_trait(tr: &ItemTrait, ctx: &TypeContext) -> Result<CallbackDef
                     let pname = match pt.pat.as_ref() {
                         Pat::Ident(pi) => pi.ident.to_string(),
                         _ => {
-                            return Err(SchemaError::new(format!(
-                                "parameter in {name}::{} must be a simple identifier",
-                                m.sig.ident
-                            )));
+                            return Err(SchemaError::spanned(
+                                &pt.pat,
+                                format!(
+                                    "parameter in {name}::{} must be a simple identifier",
+                                    m.sig.ident
+                                ),
+                            ));
                         }
                     };
                     let ty = parse_type(&pt.ty, None, ctx)?;
@@ -328,10 +405,13 @@ fn parse_callback_trait(tr: &ItemTrait, ctx: &TypeContext) -> Result<CallbackDef
             }
         }
         if !saw_self {
-            return Err(SchemaError::new(format!(
-                "#[scarf(callback)] method {name}::{} must take `&self`",
-                m.sig.ident
-            )));
+            return Err(SchemaError::spanned(
+                &m.sig.ident,
+                format!(
+                    "#[scarf(callback)] method {name}::{} must take `&self`",
+                    m.sig.ident
+                ),
+            ));
         }
         let ret = match &m.sig.output {
             ReturnType::Default => TypeRef::Unit,
@@ -349,8 +429,10 @@ fn parse_callback_trait(tr: &ItemTrait, ctx: &TypeContext) -> Result<CallbackDef
 
 fn parse_impl(
     imp: &ItemImpl,
+    mod_name: &str,
     objects: &mut [ObjectDef],
     ctx: &TypeContext,
+    spans: &mut BTreeMap<String, Span>,
 ) -> Result<(), SchemaError> {
     if imp.trait_.is_some() {
         return Ok(());
@@ -370,14 +452,17 @@ fn parse_impl(
         if let ImplItem::Fn(m) = item {
             match parse_scarf_attr(&m.attrs)? {
                 Some(ScarfAttr::Export) => {
-                    let func = parse_sig(&m.sig, Some(&owner_name), ctx)?;
+                    let func = parse_sig(&m.sig, mod_name, Some(&owner_name), ctx, spans)?;
                     obj.methods.push(func);
                 }
                 Some(other) => {
-                    return Err(SchemaError::new(format!(
-                        "unsupported attribute {other:?} on method {owner_name}::{}",
-                        m.sig.ident
-                    )));
+                    return Err(SchemaError::spanned(
+                        &m.sig.ident,
+                        format!(
+                            "unsupported attribute {other:?} on method {owner_name}::{}",
+                            m.sig.ident
+                        ),
+                    ));
                 }
                 None => {}
             }
@@ -389,23 +474,33 @@ fn parse_impl(
 
 fn parse_sig(
     sig: &syn::Signature,
+    mod_name: &str,
     owner: Option<&str>,
     ctx: &TypeContext,
+    spans: &mut BTreeMap<String, Span>,
 ) -> Result<FuncDef, SchemaError> {
     let is_async = sig.asyncness.is_some();
+    let sym = match owner {
+        Some(o) => format!("__scarf_{mod_name}_method_{o}_{}", sig.ident),
+        None => format!("__scarf_{mod_name}_fn_{}", sig.ident),
+    };
+    spans.insert(sym.clone(), sig.ident.span());
     let mut has_self = false;
     let mut params = Vec::new();
     for input in &sig.inputs {
         match input {
             FnArg::Receiver(r) => {
                 if owner.is_none() {
-                    return Err(SchemaError::new("free function cannot take self"));
+                    return Err(SchemaError::spanned(r, "free function cannot take self"));
                 }
                 if r.reference.is_none() || r.mutability.is_some() {
-                    return Err(SchemaError::new(format!(
-                        "#[scarf(object)] method {} must take `&self` (use interior mutability for mutation)",
-                        sig.ident
-                    )));
+                    return Err(SchemaError::spanned(
+                        r,
+                        format!(
+                            "#[scarf(object)] method {} must take `&self` (use interior mutability for mutation)",
+                            sig.ident
+                        ),
+                    ));
                 }
                 has_self = true;
             }
@@ -413,12 +508,13 @@ fn parse_sig(
                 let name = match pt.pat.as_ref() {
                     Pat::Ident(pi) => pi.ident.to_string(),
                     _ => {
-                        return Err(SchemaError::new(format!(
-                            "parameter in {} must be a simple identifier",
-                            sig.ident
-                        )));
+                        return Err(SchemaError::spanned(
+                            &pt.pat,
+                            format!("parameter in {} must be a simple identifier", sig.ident),
+                        ));
                     }
                 };
+                spans.insert(format!("{sym}::{name}"), pt.ty.span());
                 let ty = parse_type(&pt.ty, owner, ctx)?;
                 params.push(ParamDef { name, ty });
             }
@@ -456,26 +552,30 @@ fn parse_type(
                         return Ok(TypeRef::StrRef);
                     }
                     let resolved = if ident == "Self" {
-                        self_type.ok_or_else(|| SchemaError::new("unexpected &Self"))?
+                        self_type.ok_or_else(|| SchemaError::spanned(ty, "unexpected &Self"))?
                     } else {
                         ident.as_str()
                     };
                     if !is_mut && ctx.objects.contains(resolved) {
                         return Ok(TypeRef::ObjectRef(resolved.to_string()));
                     }
-                    Err(SchemaError::new(format!(
-                        "unsupported reference type &{}{ident}",
-                        if is_mut { "mut " } else { "" }
-                    )))
+                    Err(SchemaError::spanned(
+                        ty,
+                        format!(
+                            "unsupported reference type &{}{ident}",
+                            if is_mut { "mut " } else { "" }
+                        ),
+                    ))
                 }
                 Type::TraitObject(to) if !is_mut => {
                     let trait_name = parse_trait_object_name(to)?;
                     if ctx.callbacks.contains(&trait_name) {
                         Ok(TypeRef::CallbackRef(trait_name))
                     } else {
-                        Err(SchemaError::new(format!(
-                            "unknown #[scarf(callback)] trait `{trait_name}`"
-                        )))
+                        Err(SchemaError::spanned(
+                            ty,
+                            format!("unknown #[scarf(callback)] trait `{trait_name}`"),
+                        ))
                     }
                 }
                 Type::Slice(sl) => {
@@ -491,13 +591,19 @@ fn parse_type(
                         } else {
                             TypeRef::PodSliceRef(name)
                         }),
-                        other => Err(SchemaError::new(format!(
-                            "slice reference only supports u8 or #[scarf(pod)], found {}",
-                            other.canonical_name()
-                        ))),
+                        other => Err(SchemaError::spanned(
+                            ty,
+                            format!(
+                                "slice reference only supports u8 or #[scarf(pod)], found {}",
+                                other.canonical_name()
+                            ),
+                        )),
                     }
                 }
-                _ => Err(SchemaError::new("unsupported reference type in bridge")),
+                _ => Err(SchemaError::spanned(
+                    ty,
+                    "unsupported reference type in bridge",
+                )),
             }
         }
         Type::Path(tp) => {
@@ -505,7 +611,7 @@ fn parse_type(
                 .path
                 .segments
                 .last()
-                .ok_or_else(|| SchemaError::new("empty type path"))?;
+                .ok_or_else(|| SchemaError::spanned(ty, "empty type path"))?;
             let name = seg.ident.to_string();
             match name.as_str() {
                 "bool" => Ok(TypeRef::Scalar(ScalarKind::Bool)),
@@ -526,7 +632,8 @@ fn parse_type(
                 "Box" => {
                     let arg = single_type_arg(&seg.arguments, "Box")?;
                     let Type::TraitObject(to) = arg else {
-                        return Err(SchemaError::new(
+                        return Err(SchemaError::spanned(
+                            ty,
                             "Box<T> in #[scarf::bridge] only supports Box<dyn CallbackTrait>",
                         ));
                     };
@@ -534,9 +641,10 @@ fn parse_type(
                     if ctx.callbacks.contains(&trait_name) {
                         Ok(TypeRef::CallbackOwned(trait_name))
                     } else {
-                        Err(SchemaError::new(format!(
-                            "unknown #[scarf(callback)] trait `{trait_name}`"
-                        )))
+                        Err(SchemaError::spanned(
+                            ty,
+                            format!("unknown #[scarf(callback)] trait `{trait_name}`"),
+                        ))
                     }
                 }
                 "Vec" => {
@@ -555,8 +663,8 @@ fn parse_type(
                     ))
                 }
                 "Self" => {
-                    let owner =
-                        self_type.ok_or_else(|| SchemaError::new("unexpected Self type"))?;
+                    let owner = self_type
+                        .ok_or_else(|| SchemaError::spanned(ty, "unexpected Self type"))?;
                     Ok(TypeRef::Object(owner.to_string()))
                 }
                 other => {
@@ -569,12 +677,16 @@ fn parse_type(
                     } else if ctx.objects.contains(other) {
                         Ok(TypeRef::Object(other.to_string()))
                     } else {
-                        Err(SchemaError::new(format!("unknown bridged type `{other}`")))
+                        Err(SchemaError::spanned(
+                            ty,
+                            format!("unknown bridged type `{other}`"),
+                        ))
                     }
                 }
             }
         }
-        _ => Err(SchemaError::new(
+        _ => Err(SchemaError::spanned(
+            ty,
             "unsupported Rust type in #[scarf::bridge]",
         )),
     }
@@ -640,7 +752,7 @@ fn two_type_args<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_source_file;
+    use super::{parse_source_file, parse_source_file_module};
 
     #[test]
     fn parse_and_hash_stability() {
@@ -669,10 +781,11 @@ mod tests {
         assert_eq!(s1.hash(), s2.hash());
         assert_eq!(s1.callbacks.len(), 1);
         assert!(s1.functions[0].is_async);
+        assert_eq!(s1.func_symbol(&s1.functions[0]), "__scarf_demo_fn_run_job");
     }
 
     #[test]
-    fn reject_borrowed_slice_in_async() {
+    fn reject_borrowed_slice_in_async_with_span() {
         let src = r#"
             #[scarf::bridge]
             pub mod bad {
@@ -680,6 +793,27 @@ mod tests {
                 pub async fn bad_async(data: &[u8]) -> u64 { 0 }
             }
         "#;
+        let err = parse_source_file(src).unwrap_err();
+        assert!(err.span.is_some());
+    }
+
+    #[test]
+    fn select_module_when_multiple_bridges_exist() {
+        let src = r#"
+            #[scarf::bridge]
+            pub mod alpha {
+                #[scarf(export)]
+                pub fn one() -> u32 { 1 }
+            }
+            #[scarf::bridge]
+            pub mod beta {
+                #[scarf(export)]
+                pub fn two() -> u32 { 2 }
+            }
+        "#;
         assert!(parse_source_file(src).is_err());
+        let b = parse_source_file_module(src, Some("beta")).unwrap();
+        assert_eq!(b.module_name, "beta");
+        assert_eq!(b.func_symbol(&b.functions[0]), "__scarf_beta_fn_two");
     }
 }

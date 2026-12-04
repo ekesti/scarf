@@ -6,6 +6,9 @@ pub mod parse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use proc_macro2::Span;
+use syn::spanned::Spanned;
+
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_SYSCALL_ARGS: usize = 32;
 
@@ -49,6 +52,21 @@ impl Schema {
         self.functions
             .iter()
             .chain(self.objects.iter().flat_map(|o| o.methods.iter()))
+    }
+
+    pub fn runtime_symbol(&self, suffix: &str) -> String {
+        format!("__scarf_{}_{suffix}", self.module_name)
+    }
+
+    pub fn object_drop_symbol(&self, object_name: &str) -> String {
+        format!("__scarf_{}_drop_{object_name}", self.module_name)
+    }
+
+    pub fn func_symbol(&self, f: &FuncDef) -> String {
+        match &f.owner {
+            Some(owner) => format!("__scarf_{}_method_{owner}_{}", self.module_name, f.name),
+            None => format!("__scarf_{}_fn_{}", self.module_name, f.name),
+        }
     }
 }
 
@@ -125,13 +143,6 @@ pub struct FuncDef {
 }
 
 impl FuncDef {
-    pub fn symbol_name(&self) -> String {
-        match &self.owner {
-            Some(owner) => format!("__scarf_method_{owner}_{}", self.name),
-            None => format!("__scarf_fn_{}", self.name),
-        }
-    }
-
     pub fn has_wire_params(&self) -> bool {
         self.params.iter().any(|p| p.ty.is_wire_param())
     }
@@ -301,18 +312,42 @@ impl TypeRef {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct SchemaError {
     pub message: String,
+    pub span: Option<Span>,
 }
 
 impl SchemaError {
     pub fn new(msg: impl Into<String>) -> Self {
         Self {
             message: msg.into(),
+            span: None,
         }
     }
+
+    pub fn spanned(node: &impl Spanned, msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            span: Some(node.span()),
+        }
+    }
+
+    pub fn with_span(mut self, span: Option<Span>) -> Self {
+        if self.span.is_none() {
+            self.span = span;
+        }
+        self
+    }
 }
+
+impl PartialEq for SchemaError {
+    fn eq(&self, other: &Self) -> bool {
+        self.message == other.message
+    }
+}
+
+impl Eq for SchemaError {}
 
 impl fmt::Display for SchemaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -323,6 +358,14 @@ impl fmt::Display for SchemaError {
 impl std::error::Error for SchemaError {}
 
 pub fn validate(schema: &Schema) -> Result<(), SchemaError> {
+    validate_with_spans(schema, &BTreeMap::new())
+}
+
+pub(crate) fn validate_with_spans(
+    schema: &Schema,
+    spans: &BTreeMap<String, Span>,
+) -> Result<(), SchemaError> {
+    let span_for = |key: &str| spans.get(key).copied();
     let mut type_names = BTreeSet::new();
     for name in schema
         .pods
@@ -334,9 +377,10 @@ pub fn validate(schema: &Schema) -> Result<(), SchemaError> {
         .chain(schema.callbacks.iter().map(|c| &c.name))
     {
         if !type_names.insert(name.as_str()) {
-            return Err(SchemaError::new(format!(
-                "duplicate bridged type name: {name}"
-            )));
+            return Err(
+                SchemaError::new(format!("duplicate bridged type name: {name}"))
+                    .with_span(span_for(name)),
+            );
         }
     }
 
@@ -348,15 +392,18 @@ pub fn validate(schema: &Schema) -> Result<(), SchemaError> {
             return Err(SchemaError::new(format!(
                 "#[scarf(pod)] struct {} must have at least one field",
                 pod.name
-            )));
+            ))
+            .with_span(span_for(&pod.name)));
         }
         let mut visiting = BTreeSet::new();
-        validate_pod_fields(pod, &pod_map, &mut visiting)?;
+        validate_pod_fields(pod, &pod_map, &mut visiting)
+            .map_err(|e| e.with_span(span_for(&pod.name)))?;
     }
 
     for rec in &schema.records {
         for f in &rec.fields {
-            validate_value_type(&f.ty, schema, &format!("record {}.{}", rec.name, f.name))?;
+            validate_value_type(&f.ty, schema, &format!("record {}.{}", rec.name, f.name))
+                .map_err(|e| e.with_span(span_for(&rec.name)))?;
         }
     }
 
@@ -365,13 +412,15 @@ pub fn validate(schema: &Schema) -> Result<(), SchemaError> {
             return Err(SchemaError::new(format!(
                 "#[scarf(export)] enum {} must have at least one variant",
                 en.name
-            )));
+            ))
+            .with_span(span_for(&en.name)));
         }
         for v in &en.variants {
             match &v.kind {
                 VariantKind::Unit => {}
                 VariantKind::Tuple(ty) => {
-                    validate_value_type(ty, schema, &format!("enum {}::{}", en.name, v.name))?;
+                    validate_value_type(ty, schema, &format!("enum {}::{}", en.name, v.name))
+                        .map_err(|e| e.with_span(span_for(&en.name)))?;
                 }
                 VariantKind::Struct(fields) => {
                     for f in fields {
@@ -379,7 +428,8 @@ pub fn validate(schema: &Schema) -> Result<(), SchemaError> {
                             &f.ty,
                             schema,
                             &format!("enum {}::{}.{}", en.name, v.name, f.name),
-                        )?;
+                        )
+                        .map_err(|e| e.with_span(span_for(&en.name)))?;
                     }
                 }
             }
@@ -391,38 +441,45 @@ pub fn validate(schema: &Schema) -> Result<(), SchemaError> {
             return Err(SchemaError::new(format!(
                 "#[scarf(callback)] trait {} must have at least one method",
                 cb.name
-            )));
+            ))
+            .with_span(span_for(&cb.name)));
         }
         let mut method_names = BTreeSet::new();
         for m in &cb.methods {
+            let mkey = format!("cb::{}::{}", cb.name, m.name);
+            let mspan = span_for(&mkey).or_else(|| span_for(&cb.name));
             if !method_names.insert(m.name.as_str()) {
                 return Err(SchemaError::new(format!(
                     "duplicate method {} in #[scarf(callback)] trait {}",
                     m.name, cb.name
-                )));
+                ))
+                .with_span(mspan));
             }
             for p in &m.params {
                 validate_callback_param_type(
                     &p.ty,
                     schema,
                     &format!("param {} of {}::{}", p.name, cb.name, m.name),
-                )?;
+                )
+                .map_err(|e| e.with_span(mspan))?;
             }
             validate_callback_return_type(
                 &m.ret,
                 schema,
                 &format!("return type of {}::{}", cb.name, m.name),
-            )?;
+            )
+            .map_err(|e| e.with_span(mspan))?;
         }
     }
 
     let mut symbols = BTreeSet::new();
     for f in schema.all_functions() {
-        let sym = f.symbol_name();
+        let sym = schema.func_symbol(f);
+        let fspan = span_for(&sym);
         if !symbols.insert(sym.clone()) {
-            return Err(SchemaError::new(format!(
-                "duplicate exported symbol: {sym}"
-            )));
+            return Err(
+                SchemaError::new(format!("duplicate exported symbol: {sym}")).with_span(fspan),
+            );
         }
         if f.c_arg_count() > MAX_SYSCALL_ARGS {
             return Err(SchemaError::new(format!(
@@ -430,20 +487,26 @@ pub fn validate(schema: &Schema) -> Result<(), SchemaError> {
                 f.name,
                 f.c_arg_count(),
                 MAX_SYSCALL_ARGS
-            )));
+            ))
+            .with_span(fspan));
         }
         for p in &f.params {
+            let pkey = format!("{sym}::{}", p.name);
+            let pspan = span_for(&pkey).or(fspan);
             if f.is_async {
                 validate_async_param_type(
                     &p.ty,
                     schema,
                     &format!("param {} of {}", p.name, f.name),
-                )?;
+                )
+                .map_err(|e| e.with_span(pspan))?;
             } else {
-                validate_param_type(&p.ty, schema, &format!("param {} of {}", p.name, f.name))?;
+                validate_param_type(&p.ty, schema, &format!("param {} of {}", p.name, f.name))
+                    .map_err(|e| e.with_span(pspan))?;
             }
         }
-        validate_return_type(&f.ret, schema, &format!("return type of {}", f.name))?;
+        validate_return_type(&f.ret, schema, &format!("return type of {}", f.name))
+            .map_err(|e| e.with_span(fspan))?;
     }
 
     Ok(())

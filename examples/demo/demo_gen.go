@@ -16,8 +16,9 @@ import (
 
 const (
 	DefaultLibName          = "demo"
+	DefaultModuleName       = "demo"
 	ExpectedProtocolVersion = uint32(1)
-	ExpectedSchemaHash      = uint64(0x1036a1a7a675083b)
+	ExpectedSchemaHash      = uint64(0x3797bceeda3b0b32)
 )
 
 type Vec2 struct {
@@ -387,120 +388,120 @@ func OpenWithOptions(opts scarf.LoadOptions) (*Library, error) {
 	if opts.Name == "" {
 		opts.Name = DefaultLibName
 	}
-	base, err := scarf.Open(opts, ExpectedProtocolVersion, ExpectedSchemaHash)
+	base, err := scarf.Open(opts, DefaultModuleName, ExpectedProtocolVersion, ExpectedSchemaHash)
 	if err != nil {
 		return nil, err
 	}
 	l := &Library{base: base}
-	if l.symDropCounter, err = base.Sym("__scarf_drop_Counter"); err != nil {
+	if l.symDropCounter, err = base.Sym("__scarf_demo_drop_Counter"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnAddF64, err = base.Sym("__scarf_fn_add_f64"); err != nil {
+	if l.symFnAddF64, err = base.Sym("__scarf_demo_fn_add_f64"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnSumPod, err = base.Sym("__scarf_fn_sum_pod"); err != nil {
+	if l.symFnSumPod, err = base.Sym("__scarf_demo_fn_sum_pod"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnScalePodInPlace, err = base.Sym("__scarf_fn_scale_pod_in_place"); err != nil {
+	if l.symFnScalePodInPlace, err = base.Sym("__scarf_demo_fn_scale_pod_in_place"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnXorInto, err = base.Sym("__scarf_fn_xor_into"); err != nil {
+	if l.symFnXorInto, err = base.Sym("__scarf_demo_fn_xor_into"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnFillPatternInto, err = base.Sym("__scarf_fn_fill_pattern_into"); err != nil {
+	if l.symFnFillPatternInto, err = base.Sym("__scarf_demo_fn_fill_pattern_into"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnMakeOwnedGradient, err = base.Sym("__scarf_fn_make_owned_gradient"); err != nil {
+	if l.symFnMakeOwnedGradient, err = base.Sym("__scarf_demo_fn_make_owned_gradient"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnEchoProfile, err = base.Sym("__scarf_fn_echo_profile"); err != nil {
+	if l.symFnEchoProfile, err = base.Sym("__scarf_demo_fn_echo_profile"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnShapeArea, err = base.Sym("__scarf_fn_shape_area"); err != nil {
+	if l.symFnShapeArea, err = base.Sym("__scarf_demo_fn_shape_area"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnMakeShape, err = base.Sym("__scarf_fn_make_shape"); err != nil {
+	if l.symFnMakeShape, err = base.Sym("__scarf_demo_fn_make_shape"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnSafeDiv, err = base.Sym("__scarf_fn_safe_div"); err != nil {
+	if l.symFnSafeDiv, err = base.Sym("__scarf_demo_fn_safe_div"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnGreet, err = base.Sym("__scarf_fn_greet"); err != nil {
+	if l.symFnGreet, err = base.Sym("__scarf_demo_fn_greet"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnTriggerPanic, err = base.Sym("__scarf_fn_trigger_panic"); err != nil {
+	if l.symFnTriggerPanic, err = base.Sym("__scarf_demo_fn_trigger_panic"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnRunWithBorrowedCallback, err = base.Sym("__scarf_fn_run_with_borrowed_callback"); err != nil {
+	if l.symFnRunWithBorrowedCallback, err = base.Sym("__scarf_demo_fn_run_with_borrowed_callback"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnTransformViaCallback, err = base.Sym("__scarf_fn_transform_via_callback"); err != nil {
+	if l.symFnTransformViaCallback, err = base.Sym("__scarf_demo_fn_transform_via_callback"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnResolveKey, err = base.Sym("__scarf_fn_resolve_key"); err != nil {
+	if l.symFnResolveKey, err = base.Sym("__scarf_demo_fn_resolve_key"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnValidateKey, err = base.Sym("__scarf_fn_validate_key"); err != nil {
+	if l.symFnValidateKey, err = base.Sym("__scarf_demo_fn_validate_key"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnRunOnWorkerThread, err = base.Sym("__scarf_fn_run_on_worker_thread"); err != nil {
+	if l.symFnRunOnWorkerThread, err = base.Sym("__scarf_demo_fn_run_on_worker_thread"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnActiveAsyncFutures, err = base.Sym("__scarf_fn_active_async_futures"); err != nil {
+	if l.symFnActiveAsyncFutures, err = base.Sym("__scarf_demo_fn_active_async_futures"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnComputeAsync, err = base.Sym("__scarf_fn_compute_async"); err != nil {
+	if l.symFnComputeAsync, err = base.Sym("__scarf_demo_fn_compute_async"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnComputeAsyncOwnedBytes, err = base.Sym("__scarf_fn_compute_async_owned_bytes"); err != nil {
+	if l.symFnComputeAsyncOwnedBytes, err = base.Sym("__scarf_demo_fn_compute_async_owned_bytes"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnAsyncWithListener, err = base.Sym("__scarf_fn_async_with_listener"); err != nil {
+	if l.symFnAsyncWithListener, err = base.Sym("__scarf_demo_fn_async_with_listener"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symFnAsyncPanic, err = base.Sym("__scarf_fn_async_panic"); err != nil {
+	if l.symFnAsyncPanic, err = base.Sym("__scarf_demo_fn_async_panic"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symCounterNew, err = base.Sym("__scarf_method_Counter_new"); err != nil {
+	if l.symCounterNew, err = base.Sym("__scarf_demo_method_Counter_new"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symCounterAdd, err = base.Sym("__scarf_method_Counter_add"); err != nil {
+	if l.symCounterAdd, err = base.Sym("__scarf_demo_method_Counter_add"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symCounterGet, err = base.Sym("__scarf_method_Counter_get"); err != nil {
+	if l.symCounterGet, err = base.Sym("__scarf_demo_method_Counter_get"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symCounterMergeFrom, err = base.Sym("__scarf_method_Counter_merge_from"); err != nil {
+	if l.symCounterMergeFrom, err = base.Sym("__scarf_demo_method_Counter_merge_from"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
-	if l.symCounterAddAsync, err = base.Sym("__scarf_method_Counter_add_async"); err != nil {
+	if l.symCounterAddAsync, err = base.Sym("__scarf_demo_method_Counter_add_async"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}

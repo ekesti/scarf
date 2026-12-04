@@ -90,6 +90,7 @@ pub fn generate_bindings(
 
     ln!(out, "const (");
     ln!(out, "\tDefaultLibName          = {lib_name:?}");
+    ln!(out, "\tDefaultModuleName       = {:?}", schema.module_name);
     ln!(
         out,
         "\tExpectedProtocolVersion = uint32({PROTOCOL_VERSION})"
@@ -503,7 +504,7 @@ fn emit_library_struct(out: &mut String, schema: &Schema) {
     ln!(out, "\t}}");
     ln!(
         out,
-        "\tbase, err := scarf.Open(opts, ExpectedProtocolVersion, ExpectedSchemaHash)"
+        "\tbase, err := scarf.Open(opts, DefaultModuleName, ExpectedProtocolVersion, ExpectedSchemaHash)"
     );
     ln!(out, "\tif err != nil {{");
     ln!(out, "\t\treturn nil, err");
@@ -511,7 +512,7 @@ fn emit_library_struct(out: &mut String, schema: &Schema) {
     ln!(out, "\tl := &Library{{base: base}}");
     for o in &schema.objects {
         let field = format!("symDrop{}", to_pascal(&o.name));
-        let sym = format!("__scarf_drop_{}", o.name);
+        let sym = schema.object_drop_symbol(&o.name);
         ln!(
             out,
             "\tif l.{field}, err = base.Sym({sym:?}); err != nil {{"
@@ -522,7 +523,7 @@ fn emit_library_struct(out: &mut String, schema: &Schema) {
     }
     for f in schema.all_functions() {
         let field = sym_field_name(f);
-        let sym = f.symbol_name();
+        let sym = schema.func_symbol(f);
         ln!(
             out,
             "\tif l.{field}, err = base.Sym({sym:?}); err != nil {{"

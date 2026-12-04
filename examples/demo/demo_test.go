@@ -519,7 +519,12 @@ func TestGoCallbackPanicRoundTripAndConcurrencyStress(t *testing.T) {
 }
 
 func TestSchemaHashMismatchRejected(t *testing.T) {
-	_, err := scarf.Open(scarf.LoadOptions{Path: demoLibPath(t)}, ExpectedProtocolVersion, ExpectedSchemaHash^1)
+	_, err := scarf.Open(
+		scarf.LoadOptions{Path: demoLibPath(t)},
+		DefaultModuleName,
+		ExpectedProtocolVersion,
+		ExpectedSchemaHash^1,
+	)
 	if err == nil {
 		t.Fatal("expected schema hash mismatch error")
 	}

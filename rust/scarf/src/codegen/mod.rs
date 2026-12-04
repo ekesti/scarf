@@ -14,6 +14,9 @@ pub struct GenerateOptions {
     pub out_dir: PathBuf,
     pub pkg: String,
     pub lib_name: String,
+    /// Optional bridge module name when `input` contains multiple
+    /// `#[scarf::bridge]` modules.
+    pub module: Option<String>,
     pub runtime_import: String,
     pub gofmt: bool,
 }
@@ -31,6 +34,7 @@ impl GenerateOptions {
             out_dir: out_dir.into(),
             pkg,
             lib_name,
+            module: None,
             runtime_import: DEFAULT_RUNTIME_IMPORT.to_string(),
             gofmt: true,
         }
@@ -42,7 +46,7 @@ impl GenerateOptions {
 pub fn generate(opts: &GenerateOptions) -> Result<(), String> {
     let src = fs::read_to_string(&opts.input)
         .map_err(|e| format!("read {}: {e}", opts.input.display()))?;
-    let schema = scarf_schema::parse::parse_source_file(&src)
+    let schema = scarf_schema::parse::parse_source_file_module(&src, opts.module.as_deref())
         .map_err(|e| format!("parse schema {}: {e}", opts.input.display()))?;
 
     fs::create_dir_all(&opts.out_dir)

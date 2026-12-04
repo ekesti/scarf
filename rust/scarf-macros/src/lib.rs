@@ -18,8 +18,13 @@ pub fn bridge(_attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 fn expand_bridge(item_mod: &mut ItemMod) -> syn::Result<TokenStream2> {
-    let schema = parse_bridge_mod(item_mod)
-        .map_err(|e| syn::Error::new_spanned(&item_mod.ident, e.message))?;
+    let schema = parse_bridge_mod(item_mod).map_err(|e| {
+        if let Some(span) = e.span {
+            syn::Error::new(span, e.message)
+        } else {
+            syn::Error::new_spanned(&item_mod.ident, e.message)
+        }
+    })?;
 
     let (_, items) = item_mod
         .content
@@ -109,7 +114,7 @@ fn generate_ffi_module(schema: &Schema) -> TokenStream2 {
         .objects
         .iter()
         .map(|o| {
-            let drop_fn = format_ident!("__scarf_drop_{}", o.name);
+            let drop_fn = format_ident!("{}", schema.object_drop_symbol(&o.name));
             let obj_ty = format_ident!("{}", o.name);
             quote! {
                 #[unsafe(no_mangle)]
@@ -120,7 +125,17 @@ fn generate_ffi_module(schema: &Schema) -> TokenStream2 {
         })
         .collect();
 
-    let fn_exports: Vec<_> = schema.all_functions().map(gen_func_export).collect();
+    let fn_exports: Vec<_> = schema
+        .all_functions()
+        .map(|f| gen_func_export(schema, f))
+        .collect();
+
+    let sym_abi_info = format_ident!("{}", schema.runtime_symbol("abi_info"));
+    let sym_pod_layout = format_ident!("{}", schema.runtime_symbol("pod_layout"));
+    let sym_free = format_ident!("{}", schema.runtime_symbol("free"));
+    let sym_set_trampoline = format_ident!("{}", schema.runtime_symbol("set_trampoline"));
+    let sym_future_poll = format_ident!("{}", schema.runtime_symbol("future_poll"));
+    let sym_future_drop = format_ident!("{}", schema.runtime_symbol("future_drop"));
 
     quote! {
         #[doc(hidden)]
@@ -139,7 +154,7 @@ fn generate_ffi_module(schema: &Schema) -> TokenStream2 {
             ];
 
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn __scarf_abi_info(out: *mut ::scarf::__private::AbiInfo) {
+            pub unsafe extern "C" fn #sym_abi_info(out: *mut ::scarf::__private::AbiInfo) {
                 if !out.is_null() {
                     unsafe {
                         *out = ::scarf::__private::AbiInfo {
@@ -152,7 +167,7 @@ fn generate_ffi_module(schema: &Schema) -> TokenStream2 {
             }
 
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn __scarf_pod_layout(
+            pub unsafe extern "C" fn #sym_pod_layout(
                 idx: usize,
                 out: *mut ::scarf::__private::PodLayout,
             ) -> usize {
@@ -167,17 +182,17 @@ fn generate_ffi_module(schema: &Schema) -> TokenStream2 {
             }
 
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn __scarf_free(ptr: *mut u8, len: usize, cap: usize) {
+            pub unsafe extern "C" fn #sym_free(ptr: *mut u8, len: usize, cap: usize) {
                 unsafe { ::scarf::__private::free_buf(ptr, len, cap) };
             }
 
             #[unsafe(no_mangle)]
-            pub extern "C" fn __scarf_set_trampoline(fn_ptr: usize) {
+            pub extern "C" fn #sym_set_trampoline(fn_ptr: usize) {
                 ::scarf::__private::callback::set_trampoline(fn_ptr);
             }
 
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn __scarf_future_poll(
+            pub unsafe extern "C" fn #sym_future_poll(
                 handle: usize,
                 wake_cb_id: u64,
                 out_buf: *mut ::scarf::__private::ScarfBuf,
@@ -186,7 +201,7 @@ fn generate_ffi_module(schema: &Schema) -> TokenStream2 {
             }
 
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn __scarf_future_drop(handle: usize) {
+            pub unsafe extern "C" fn #sym_future_drop(handle: usize) {
                 unsafe { ::scarf::__private::future::drop_future_handle(handle) };
             }
 
@@ -617,8 +632,8 @@ fn encode_wire_vec(val: &TokenStream2) -> TokenStream2 {
     }}
 }
 
-fn gen_func_export(f: &FuncDef) -> TokenStream2 {
-    let sym = format_ident!("{}", f.symbol_name());
+fn gen_func_export(schema: &Schema, f: &FuncDef) -> TokenStream2 {
+    let sym = format_ident!("{}", schema.func_symbol(f));
     let mut prep = prepare_call(f);
 
     if f.is_async {

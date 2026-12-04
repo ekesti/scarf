@@ -1,3 +1,5 @@
+pub mod extra;
+
 #[scarf::bridge]
 pub mod demo {
     use std::future::Future;

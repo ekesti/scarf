@@ -50,7 +50,7 @@ func PlatformLibFilename(stem string) string {
 	}
 }
 
-func Open(opts LoadOptions, wantProtocol uint32, wantSchemaHash uint64) (*Library, error) {
+func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHash uint64) (*Library, error) {
 	path, err := resolveLibraryPath(opts)
 	if err != nil {
 		return nil, err
@@ -72,7 +72,9 @@ func Open(opts LoadOptions, wantProtocol uint32, wantSchemaHash uint64) (*Librar
 		}
 	}()
 
-	reqSym := func(name string) (uintptr, error) {
+	prefix := "__scarf_" + moduleName + "_"
+	reqSym := func(suffix string) (uintptr, error) {
+		name := prefix + suffix
 		sym, err := lookupSymbol(h, name)
 		if err != nil {
 			return 0, fmt.Errorf("scarf: lookup %s in %q: %w", name, path, err)
@@ -80,27 +82,27 @@ func Open(opts LoadOptions, wantProtocol uint32, wantSchemaHash uint64) (*Librar
 		return sym, nil
 	}
 
-	symInfo, err := reqSym("__scarf_abi_info")
+	symInfo, err := reqSym("abi_info")
 	if err != nil {
 		return nil, err
 	}
-	symPod, err := reqSym("__scarf_pod_layout")
+	symPod, err := reqSym("pod_layout")
 	if err != nil {
 		return nil, err
 	}
-	symFree, err := reqSym("__scarf_free")
+	symFree, err := reqSym("free")
 	if err != nil {
 		return nil, err
 	}
-	symSetTramp, err := reqSym("__scarf_set_trampoline")
+	symSetTramp, err := reqSym("set_trampoline")
 	if err != nil {
 		return nil, err
 	}
-	symFuturePoll, err := reqSym("__scarf_future_poll")
+	symFuturePoll, err := reqSym("future_poll")
 	if err != nil {
 		return nil, err
 	}
-	symFutureDrop, err := reqSym("__scarf_future_drop")
+	symFutureDrop, err := reqSym("future_drop")
 	if err != nil {
 		return nil, err
 	}

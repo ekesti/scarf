@@ -106,21 +106,21 @@ pub fn schema_hash(schema: &Schema) -> u64 {
         h.write_str(&o.name);
         h.write_u32(o.methods.len() as u32);
         for m in &o.methods {
-            hash_func(&mut h, m);
+            hash_func(&mut h, schema, m);
         }
     }
 
     h.write_str("functions");
     h.write_u32(schema.functions.len() as u32);
     for f in &schema.functions {
-        hash_func(&mut h, f);
+        hash_func(&mut h, schema, f);
     }
 
     h.finish()
 }
 
-fn hash_func(h: &mut Hasher, f: &crate::FuncDef) {
-    h.write_str(&f.symbol_name());
+fn hash_func(h: &mut Hasher, schema: &Schema, f: &crate::FuncDef) {
+    h.write_str(&schema.func_symbol(f));
     h.write_u32(u32::from(f.has_self));
     h.write_u32(u32::from(f.is_async));
     h.write_u32(f.params.len() as u32);
