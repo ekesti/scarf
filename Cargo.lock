@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "demo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "scarf",
 ]
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "scarf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "scarf-macros",
  "scarf-schema",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "scarf-macros"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "scarf-schema"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proc-macro2",
  "syn",
