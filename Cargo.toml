@@ -14,6 +14,7 @@ repository = "https://github.com/ekesti/scarf"
 license = "MIT"
 
 [workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 proc-macro2 = "1"
 quote = "1"

@@ -1,167 +1,161 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
-use std::{env, process};
+use std::process;
 
+use clap::{Args, Parser, Subcommand};
 use scarf::codegen::bundle::{BundleOptions, bundle};
 use scarf::codegen::{DEFAULT_RUNTIME_IMPORT, GenerateOptions, generate};
 
-fn main() {
-    let mut args = env::args().skip(1).peekable();
-    let res = match args.peek().map(String::as_str) {
-        Some("bundle") => {
-            args.next();
-            run_bundle(args)
-        }
-        Some("generate") => {
-            args.next();
-            parse_generate_args(args).and_then(|opts| generate(&opts))
-        }
-        _ => parse_generate_args(args).and_then(|opts| generate(&opts)),
-    };
+#[derive(Parser)]
+#[command(
+    name = "scarf",
+    version,
+    about = "Strongly typed Rust-to-Go FFI bindings without cgo"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
 
+#[derive(Subcommand)]
+enum Command {
+    /// Generate Go bindings and ABI tests from a #[scarf::bridge] Rust file.
+    #[command(alias = "generate")]
+    Gen(GenArgs),
+    /// Bundle multiple scarf-powered Go dependencies into one deduplicated
+    /// cdylib.
+    Bundle(BundleArgs),
+}
+
+#[derive(Args)]
+struct GenArgs {
+    /// Path to the Rust source file containing #[scarf::bridge].
+    #[arg(short, long)]
+    input: PathBuf,
+    /// Output directory for generated Go files.
+    #[arg(short, long)]
+    out: PathBuf,
+    /// Go package name.
+    #[arg(short, long)]
+    pkg: String,
+    /// Shared library stem name (defaults to --pkg).
+    #[arg(short, long)]
+    lib: Option<String>,
+    /// Bridge module name when --input defines multiple #[scarf::bridge]
+    /// modules.
+    #[arg(short, long)]
+    module: Option<String>,
+    /// Relative directory under --out containing per-platform libraries
+    /// (<os>_<arch>/<lib>).
+    #[arg(long)]
+    embed_dir: Option<String>,
+    /// Embed gzip-compressed <lib>.gz files (decompressed on demand by
+    /// scarf/runtime).
+    #[arg(long)]
+    embed_gzip: bool,
+    /// Go import path for the scarf runtime package.
+    #[arg(long, default_value = DEFAULT_RUNTIME_IMPORT)]
+    runtime_import: String,
+    /// Skip running gofmt on generated Go files.
+    #[arg(long)]
+    no_gofmt: bool,
+}
+
+#[derive(Args)]
+struct BundleArgs {
+    /// Go project directory to inspect with `go list -deps`.
+    #[arg(short, long, default_value = ".")]
+    dir: PathBuf,
+    /// Output Go package directory for the generated bundle file and staged
+    /// library.
+    #[arg(short, long, default_value = ".")]
+    out: PathBuf,
+    /// Go package name for the generated bundle file (inferred via `go list`
+    /// when omitted).
+    #[arg(short, long)]
+    pkg: Option<String>,
+    /// Output shared library stem name.
+    #[arg(short = 'l', long, default_value = "scarf_bundle")]
+    name: String,
+    /// Rust target triple passed to `cargo build --target` (defaults to host).
+    #[arg(short, long)]
+    target: Option<String>,
+    /// Target GOOS for build tag and library filename (inferred from --target
+    /// or host).
+    #[arg(long)]
+    goos: Option<String>,
+    /// Target GOARCH for build tag (inferred from --target or host).
+    #[arg(long)]
+    goarch: Option<String>,
+    /// Relative directory under --out for the staged bundle library.
+    #[arg(long, default_value = "scarf_bundle_libs")]
+    embed_dir: String,
+    /// Stage uncompressed shared library instead of gzip-9.
+    #[arg(long)]
+    no_gzip: bool,
+    /// Build std with `-Z build-std=std,panic_unwind -Z
+    /// build-std-features=optimize_for_size`.
+    #[arg(long)]
+    build_std: bool,
+    /// Also discover scarf packages imported only by `*_test.go` files.
+    #[arg(long)]
+    include_tests: bool,
+    /// Reusable Cargo workspace directory for building the bundle cdylib.
+    #[arg(long)]
+    work_dir: Option<PathBuf>,
+    /// Go import path for the scarf runtime package.
+    #[arg(long, default_value = DEFAULT_RUNTIME_IMPORT)]
+    runtime_import: String,
+    /// Skip running gofmt on the generated Go file.
+    #[arg(long)]
+    no_gofmt: bool,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let res = match cli.command {
+        Command::Gen(args) => run_gen(args),
+        Command::Bundle(args) => run_bundle(args),
+    };
     if let Err(err) = res {
         eprintln!("scarf error: {err}");
         process::exit(1);
     }
 }
 
-fn parse_generate_args(mut it: impl Iterator<Item = String>) -> Result<GenerateOptions, String> {
-    let mut input = None;
-    let mut out_dir = None;
-    let mut pkg = None;
-    let mut lib_name = None;
-    let mut module = None;
-    let mut embed_dir = None;
-    let mut embed_gzip = false;
-    let mut runtime_import = DEFAULT_RUNTIME_IMPORT.to_string();
-    let mut gofmt = true;
-
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--input" | "-i" => input = it.next().map(PathBuf::from),
-            "--out" | "-o" => out_dir = it.next().map(PathBuf::from),
-            "--pkg" | "-p" => pkg = it.next(),
-            "--lib" | "-l" => lib_name = it.next(),
-            "--module" | "-m" => module = it.next(),
-            "--embed-dir" => {
-                embed_dir = Some(
-                    it.next()
-                        .ok_or_else(|| "--embed-dir requires a value".to_string())?,
-                );
-            }
-            "--embed-gzip" => embed_gzip = true,
-            "--runtime-import" => {
-                runtime_import = it
-                    .next()
-                    .ok_or_else(|| "--runtime-import requires a value".to_string())?;
-            }
-            "--no-gofmt" => gofmt = false,
-            "--help" | "-h" => {
-                eprintln!(
-                    "Usage:\n  scarf --input <lib.rs> --out <dir> --pkg <go_pkg> [--lib <name>] [--module <mod>] [--embed-dir <rel_dir>] [--embed-gzip] [--runtime-import <import>] [--no-gofmt]\n  scarf bundle [--dir <go_dir>] [--out <pkg_dir>] [--pkg <name>] [--name <lib>] [--target <triple>] [--goos <os>] [--goarch <arch>] [--embed-dir <rel_dir>] [--no-gzip] [--build-std] [--include-tests] [--work-dir <dir>] [--no-gofmt]"
-                );
-                process::exit(0);
-            }
-            other => return Err(format!("unknown argument: {other}")),
-        }
-    }
-
-    let input = input.ok_or("--input is required")?;
-    let out_dir = out_dir.ok_or("--out is required")?;
-    let pkg = pkg.ok_or("--pkg is required")?;
-    let lib_name = lib_name.unwrap_or_else(|| pkg.clone());
-
-    Ok(GenerateOptions {
-        input,
-        out_dir,
-        pkg,
+fn run_gen(args: GenArgs) -> Result<(), String> {
+    let lib_name = args.lib.unwrap_or_else(|| args.pkg.clone());
+    generate(&GenerateOptions {
+        input: args.input,
+        out_dir: args.out,
+        pkg: args.pkg,
         lib_name,
-        module,
-        embed_dir,
-        embed_gzip,
-        runtime_import,
-        gofmt,
+        module: args.module,
+        embed_dir: args.embed_dir,
+        embed_gzip: args.embed_gzip,
+        runtime_import: args.runtime_import,
+        gofmt: !args.no_gofmt,
     })
 }
 
-fn run_bundle(mut it: impl Iterator<Item = String>) -> Result<(), String> {
-    let mut opts = BundleOptions::default();
-
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--dir" | "-d" => {
-                opts.dir = PathBuf::from(
-                    it.next()
-                        .ok_or_else(|| "--dir requires a value".to_string())?,
-                );
-            }
-            "--out" | "-o" => {
-                opts.out_dir = PathBuf::from(
-                    it.next()
-                        .ok_or_else(|| "--out requires a value".to_string())?,
-                );
-            }
-            "--pkg" | "-p" => {
-                opts.pkg = Some(
-                    it.next()
-                        .ok_or_else(|| "--pkg requires a value".to_string())?,
-                );
-            }
-            "--name" | "-l" => {
-                opts.lib_name = it
-                    .next()
-                    .ok_or_else(|| "--name requires a value".to_string())?;
-            }
-            "--target" | "-t" => {
-                opts.target = Some(
-                    it.next()
-                        .ok_or_else(|| "--target requires a value".to_string())?,
-                );
-            }
-            "--goos" => {
-                opts.goos = Some(
-                    it.next()
-                        .ok_or_else(|| "--goos requires a value".to_string())?,
-                );
-            }
-            "--goarch" => {
-                opts.goarch = Some(
-                    it.next()
-                        .ok_or_else(|| "--goarch requires a value".to_string())?,
-                );
-            }
-            "--embed-dir" => {
-                opts.embed_dir = it
-                    .next()
-                    .ok_or_else(|| "--embed-dir requires a value".to_string())?;
-            }
-            "--no-gzip" => opts.embed_gzip = false,
-            "--build-std" => opts.build_std = true,
-            "--include-tests" => opts.include_tests = true,
-            "--work-dir" => {
-                opts.work_dir = Some(PathBuf::from(
-                    it.next()
-                        .ok_or_else(|| "--work-dir requires a value".to_string())?,
-                ));
-            }
-            "--runtime-import" => {
-                opts.runtime_import = it
-                    .next()
-                    .ok_or_else(|| "--runtime-import requires a value".to_string())?;
-            }
-            "--no-gofmt" => opts.gofmt = false,
-            "--help" | "-h" => {
-                eprintln!(
-                    "Usage: scarf bundle [--dir <go_dir>] [--out <pkg_dir>] [--pkg <name>] [--name <lib>] [--target <triple>] [--goos <os>] [--goarch <arch>] [--embed-dir <rel_dir>] [--no-gzip] [--build-std] [--include-tests] [--work-dir <dir>] [--no-gofmt]"
-                );
-                process::exit(0);
-            }
-            other => return Err(format!("unknown argument: {other}")),
-        }
-    }
-
-    let res = bundle(&opts)?;
+fn run_bundle(args: BundleArgs) -> Result<(), String> {
+    let res = bundle(&BundleOptions {
+        dir: args.dir,
+        out_dir: args.out,
+        pkg: args.pkg,
+        lib_name: args.name,
+        target: args.target,
+        goos: args.goos,
+        goarch: args.goarch,
+        embed_dir: args.embed_dir,
+        embed_gzip: !args.no_gzip,
+        build_std: args.build_std,
+        include_tests: args.include_tests,
+        work_dir: args.work_dir,
+        runtime_import: args.runtime_import,
+        gofmt: !args.no_gofmt,
+    })?;
     eprintln!(
         "scarf bundle: linked {} crate(s) ({}) -> {} ({:.2} MB raw, {:.2} MB staged)",
         res.packages.len(),

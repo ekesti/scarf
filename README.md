@@ -76,7 +76,7 @@ Build the shared library and generate Go bindings with the CLI (or via `scarf::c
 ```sh
 cargo install scarf --features cli
 cargo build --release -p mylib
-scarf --input src/lib.rs --out ../go/math --pkg math --lib mylib
+scarf gen --input src/lib.rs --out ../go/math --pkg math --lib mylib
 ```
 
 Call the generated package from pure Go (`go get github.com/ekesti/scarf`):
@@ -132,10 +132,10 @@ Resolution order: `runtime.WithPath` -> environment variable (`DefaultEnvVar`, e
 Pass `--embed-dir <rel_dir>` (or `GenerateOptions.embed_dir`) to emit 6 build-tagged `<pkg>_embed_<os>_<arch>.go` files that embed `<rel_dir>/<os>_<arch>/<lib>` and register it via `SetDefaultOptions`. Add `--embed-gzip` (`GenerateOptions.embed_gzip`) to embed gzip-compressed `<lib>.gz` files instead; `runtime.WithEmbedded` auto-detects gzip bytes and decompresses them on demand to the SHA-256-keyed cache:
 
 ```sh
-scarf --input src/lib.rs --out ../go/math --pkg math --lib mylib --embed-dir libs --embed-gzip
+scarf gen --input src/lib.rs --out ../go/math --pkg math --lib mylib --embed-dir libs --embed-gzip
 ```
 
-To keep `main` free of compiled binaries while giving Go consumers zero-setup `go get`, build (and optionally `gzip -9`) the 6 `cdylib` targets into `libs/<os>_<arch>/` during CI release, run `scarf ... --embed-dir libs --embed-gzip`, and tag that detached release commit (`vX.Y.Z`) without merging binaries back into `main`.
+To keep `main` free of compiled binaries while giving Go consumers zero-setup `go get`, build (and optionally `gzip -9`) the 6 `cdylib` targets into `libs/<os>_<arch>/` during CI release, run `scarf gen ... --embed-dir libs --embed-gzip`, and tag that detached release commit (`vX.Y.Z`) without merging binaries back into `main`.
 
 Generated embed files carry the `!scarf_noembed` build constraint. Applications importing multiple `scarf`-powered Go packages can deduplicate Rust `std` and shared crates into one library without publishing Rust crates to crates.io:
 

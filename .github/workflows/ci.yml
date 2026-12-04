@@ -68,7 +68,7 @@ jobs:
         shell: bash
         run: |
           go install mvdan.cc/gofumpt@v0.12.0
-          cargo run --release -p scarf --features cli -- \
+          cargo run --release -p scarf --features cli -- gen \
             --input rust/examples/demo/src/lib.rs \
             --out examples/demo \
             --pkg demo \

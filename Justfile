@@ -2,11 +2,11 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Regenerate Go demo bindings from rust/examples/demo/src/lib.rs
 gen:
-    cargo run --release -p scarf --features cli -- --input rust/examples/demo/src/lib.rs --out examples/demo --pkg demo --lib demo
+    cargo run --release -p scarf --features cli -- gen --input rust/examples/demo/src/lib.rs --out examples/demo --pkg demo --lib demo
 
 # Verify generated Go bindings are up to date
 gen-check:
-    cargo run --release -p scarf --features cli -- --input rust/examples/demo/src/lib.rs --out examples/demo --pkg demo --lib demo
+    cargo run --release -p scarf --features cli -- gen --input rust/examples/demo/src/lib.rs --out examples/demo --pkg demo --lib demo
     git diff --exit-code -- examples/demo/demo_gen.go examples/demo/demo_abi_test.go
 
 # Format Rust, Go, TOML, and Nix sources
