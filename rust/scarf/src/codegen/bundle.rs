@@ -7,6 +7,7 @@ use std::process::Command;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use scarf_schema::PROTOCOL_VERSION;
 
 use super::DEFAULT_RUNTIME_IMPORT;
 use super::go::{normalize_embed_dir, platform_lib_filename};
@@ -53,6 +54,9 @@ pub struct BundleOptions {
     pub build_std: bool,
     /// Also discover `scarf` packages imported only by `*_test.go` files.
     pub include_tests: bool,
+    /// Additional local Rust crate directories (e.g. host app crates) to link
+    /// into the same deduplicated bundle `cdylib`.
+    pub extra_crates: Vec<PathBuf>,
     /// Cargo workspace directory used to build the bundle `cdylib`.
     pub work_dir: Option<PathBuf>,
     pub runtime_import: String,
@@ -73,6 +77,7 @@ impl Default for BundleOptions {
             embed_gzip: true,
             build_std: false,
             include_tests: false,
+            extra_crates: Vec::new(),
             work_dir: None,
             runtime_import: DEFAULT_RUNTIME_IMPORT.to_string(),
             gofmt: true,
@@ -105,11 +110,19 @@ pub fn bundle(opts: &BundleOptions) -> Result<BundleResult, String> {
         .map_err(|e| format!("create {}: {e}", opts.out_dir.display()))?;
 
     let packages = discover_packages(&opts.dir, opts.include_tests)?;
-    if packages.is_empty() {
+    let extra = resolve_extra_crates(&opts.extra_crates)?;
+    if packages.is_empty() && extra.is_empty() {
         return Err(format!(
             "no scarf packages with Rust crate sources found in {}",
             opts.dir.display()
         ));
+    }
+
+    let mut all_crates = packages.clone();
+    for ex in extra {
+        if !all_crates.iter().any(|p| p.crate_name == ex.crate_name) {
+            all_crates.push(ex);
+        }
     }
 
     let pkg_name = match &opts.pkg {
@@ -124,8 +137,8 @@ pub fn bundle(opts: &BundleOptions) -> Result<BundleResult, String> {
     let src_dir = work_dir.join("src");
     fs::create_dir_all(&src_dir).map_err(|e| format!("create {}: {e}", src_dir.display()))?;
 
-    let cargo_toml = render_bundle_cargo_toml(&opts.lib_name, &packages);
-    let lib_rs = render_bundle_lib_rs(&packages);
+    let cargo_toml = render_bundle_cargo_toml(&opts.lib_name, &all_crates);
+    let lib_rs = render_bundle_lib_rs(&all_crates);
     write_if_changed(&work_dir.join("Cargo.toml"), &cargo_toml)?;
     write_if_changed(&src_dir.join("lib.rs"), &lib_rs)?;
 
@@ -146,7 +159,13 @@ pub fn bundle(opts: &BundleOptions) -> Result<BundleResult, String> {
         .status()
         .map_err(|e| format!("failed to run cargo build: {e}"))?;
     if !status.success() {
-        return Err(format!("cargo build exited with status {status}"));
+        let mut msg = format!("cargo build exited with status {status}");
+        if goos == "linux" && all_crates.iter().any(|p| p.crate_name.contains("rodio")) {
+            msg.push_str(
+                " (hint: bundling rodio on Linux requires ALSA development headers, e.g. libasound2-dev + pkg-config or alsa-lib)",
+            );
+        }
+        return Err(msg);
     }
 
     let raw_filename = platform_lib_filename(&goos, &opts.lib_name);
@@ -311,6 +330,13 @@ fn inspect_go_package(import_path: &str, pkg_dir: &Path) -> Result<Option<Bundle
             continue;
         };
         if let Some(meta) = src.lines().take(8).find_map(parse_crate_directive) {
+            if let Some(proto) = parse_protocol_version(&src)
+                && proto != PROTOCOL_VERSION
+            {
+                return Err(format!(
+                    "package {import_path} expects scarf protocol v{proto}, but this scarf CLI uses v{PROTOCOL_VERSION}"
+                ));
+            }
             directive = Some(meta);
             break;
         }
@@ -357,6 +383,48 @@ pub fn parse_crate_directive(line: &str) -> Option<CrateMeta> {
         return None;
     }
     Some(CrateMeta { name, rel_path })
+}
+
+fn parse_protocol_version(src: &str) -> Option<u32> {
+    for line in src.lines().take(40) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("ExpectedProtocolVersion")
+            && let Some((_, rhs)) = rest.split_once('=')
+            && let Some(inner) = rhs.trim().strip_prefix("uint32(")
+            && let Some(num) = inner.strip_suffix(')')
+        {
+            return num.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+fn resolve_extra_crates(paths: &[PathBuf]) -> Result<Vec<BundledPackage>, String> {
+    let mut out = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let dir = if raw.file_name().is_some_and(|n| n == "Cargo.toml") {
+            raw.parent().unwrap_or(raw).to_path_buf()
+        } else {
+            raw.clone()
+        };
+        let crate_dir = fs::canonicalize(&dir)
+            .map_err(|e| format!("canonicalize extra crate {}: {e}", dir.display()))?;
+        let manifest = crate_dir.join("Cargo.toml");
+        if !manifest.is_file() {
+            return Err(format!(
+                "extra crate {} is missing Cargo.toml",
+                crate_dir.display()
+            ));
+        }
+        let (crate_name, lib_ident) = read_cargo_crate_names(&manifest)?;
+        out.push(BundledPackage {
+            import_path: String::new(),
+            crate_name,
+            lib_ident,
+            crate_dir,
+        });
+    }
+    Ok(out)
 }
 
 pub fn read_cargo_crate_names(manifest: &Path) -> Result<(String, String), String> {

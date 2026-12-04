@@ -188,6 +188,18 @@ func TestExtractEmbeddedGzip(t *testing.T) {
 		t.Fatalf("second extract = (%q, %v), want %q", p2, err, p1)
 	}
 
+	// Corrupted cached file must be detected via .sha256 and automatically re-extracted.
+	if err := os.WriteFile(p1, []byte("truncated"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p3, err := extractEmbeddedLib(gzBuf.Bytes(), cacheDir)
+	if err != nil || p3 != p1 {
+		t.Fatalf("re-extract after corruption = (%q, %v), want %q", p3, err, p1)
+	}
+	if err := verifyFileSHA256(p3, rawHex); err != nil {
+		t.Fatalf("re-extracted file sha256 mismatch: %v", err)
+	}
+
 	// Corrupt gzip payload returns an error.
 	if _, err := extractEmbeddedLib([]byte{0x1f, 0x8b, 0x08, 0x00, 0xff}, cacheDir); err == nil {
 		t.Fatal("expected error for corrupt gzip data")

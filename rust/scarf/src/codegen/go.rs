@@ -115,6 +115,7 @@ pub fn generate_bindings(
     ln!(out, ")\n");
 
     let error_types = collect_error_type_names(schema);
+    let unit_enums = collect_unit_enum_names(schema);
 
     for pod in &schema.pods {
         emit_struct(
@@ -145,10 +146,10 @@ pub fn generate_bindings(
 
     let may_reenter = !schema.callbacks.is_empty();
     for obj in &schema.objects {
-        emit_object(&mut out, obj, may_reenter);
+        emit_object(&mut out, obj, may_reenter, &unit_enums);
     }
     for f in &schema.functions {
-        emit_func(&mut out, f, None, may_reenter);
+        emit_func(&mut out, f, None, may_reenter, &unit_enums);
     }
 
     out
@@ -465,6 +466,62 @@ fn emit_struct(out: &mut String, name: &str, fields: &[FieldDef], is_pod: bool, 
 
 fn emit_enum(out: &mut String, en: &EnumDef, is_err: bool) {
     let go_name = to_pascal(&en.name);
+    if !en.variants.is_empty()
+        && en
+            .variants
+            .iter()
+            .all(|v| matches!(v.kind, VariantKind::Unit))
+    {
+        ln!(out, "type {go_name} uint32\n");
+        ln!(out, "const (");
+        for (idx, v) in en.variants.iter().enumerate() {
+            let v_name = format!("{go_name}{}", to_pascal(&v.name));
+            ln!(out, "\t{v_name} {go_name} = {idx}");
+        }
+        ln!(out, ")\n");
+
+        ln!(out, "func (v {go_name}) String() string {{");
+        ln!(out, "\tswitch v {{");
+        for v in &en.variants {
+            let v_name = format!("{go_name}{}", to_pascal(&v.name));
+            ln!(out, "\tcase {v_name}:");
+            ln!(out, "\t\treturn {v_name:?}");
+        }
+        ln!(out, "\tdefault:");
+        ln!(out, "\t\treturn fmt.Sprintf(\"{go_name}(%d)\", uint32(v))");
+        ln!(out, "\t}}");
+        ln!(out, "}}\n");
+
+        if is_err {
+            ln!(
+                out,
+                "func (v {go_name}) Error() string {{ return v.String() }}\n"
+            );
+        }
+
+        ln!(
+            out,
+            "func (v {go_name}) wireEncode(w *scarf.WireWriter) {{ w.WriteU32(uint32(v)) }}\n"
+        );
+        ln!(
+            out,
+            "func decode{go_name}(r *scarf.WireReader) ({go_name}, error) {{"
+        );
+        ln!(out, "\ttag, err := r.ReadU32()");
+        ln!(out, "\tif err != nil {{");
+        ln!(out, "\t\treturn 0, err");
+        ln!(out, "\t}}");
+        ln!(out, "\tif tag >= {} {{", en.variants.len());
+        ln!(
+            out,
+            "\t\treturn 0, fmt.Errorf(\"unknown {go_name} variant tag: %d\", tag)"
+        );
+        ln!(out, "\t}}");
+        ln!(out, "\treturn {go_name}(tag), nil");
+        ln!(out, "}}\n");
+        return;
+    }
+
     let marker = format!("is{go_name}");
     ln!(out, "type {go_name} interface {{");
     if is_err {
@@ -707,7 +764,12 @@ fn emit_library_struct(out: &mut String, schema: &Schema) {
     );
 }
 
-fn emit_object(out: &mut String, obj: &ObjectDef, may_reenter: bool) {
+fn emit_object(
+    out: &mut String,
+    obj: &ObjectDef,
+    may_reenter: bool,
+    unit_enums: &BTreeSet<String>,
+) {
     let go_name = to_pascal(&obj.name);
     ln!(out, "type {go_name} struct {{");
     ln!(out, "\tlib *Library");
@@ -727,22 +789,28 @@ fn emit_object(out: &mut String, obj: &ObjectDef, may_reenter: bool) {
     ln!(out, "func (o *{go_name}) Close() {{ o.h.Close() }}\n");
 
     for m in &obj.methods {
-        emit_func(out, m, m.has_self.then_some(obj), may_reenter);
+        emit_func(out, m, m.has_self.then_some(obj), may_reenter, unit_enums);
     }
 }
 
-fn emit_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>, may_reenter: bool) {
+fn emit_func(
+    out: &mut String,
+    f: &FuncDef,
+    receiver: Option<&ObjectDef>,
+    may_reenter: bool,
+    unit_enums: &BTreeSet<String>,
+) {
     if f.is_async {
-        emit_async_func(out, f, receiver);
+        emit_async_func(out, f, receiver, unit_enums);
     } else {
-        emit_sync_func(out, f, receiver, may_reenter);
+        emit_sync_func(out, f, receiver, may_reenter, unit_enums);
     }
     if receiver.is_none() {
-        emit_pkg_func(out, f);
+        emit_pkg_func(out, f, unit_enums);
     }
 }
 
-fn emit_pkg_func(out: &mut String, f: &FuncDef) {
+fn emit_pkg_func(out: &mut String, f: &FuncDef, unit_enums: &BTreeSet<String>) {
     let (_, _, method_name) = func_signature_parts(f, None);
     let mut param_decls = Vec::new();
     let mut call_args = Vec::new();
@@ -785,7 +853,7 @@ fn emit_pkg_func(out: &mut String, f: &FuncDef) {
             TypeRef::Result(ok, _) => ok.as_ref(),
             other => other,
         };
-        let zero_ret = result_zero_prefix(ok_ty);
+        let zero_ret = result_zero_prefix(ok_ty, unit_enums);
         ln!(out, "\tlib, err := loadDefault()");
         ln!(out, "\tif err != nil {{");
         ln!(out, "\t\treturn {zero_ret}err");
@@ -971,7 +1039,13 @@ fn emit_marshal_args(out: &mut String, f: &FuncDef) -> (usize, Vec<String>) {
     (arg_idx, keep_alives)
 }
 
-fn emit_sync_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>, may_reenter: bool) {
+fn emit_sync_func(
+    out: &mut String,
+    f: &FuncDef,
+    receiver: Option<&ObjectDef>,
+    may_reenter: bool,
+    unit_enums: &BTreeSet<String>,
+) {
     let (recv_decl, lib_expr, method_name) = func_signature_parts(f, receiver);
     let param_decls: Vec<String> = f
         .params
@@ -988,7 +1062,7 @@ fn emit_sync_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>, m
 
     let (closed_stmt, nil_stmt) = match &f.ret {
         TypeRef::Result(ok_ty, _) => {
-            let z = result_zero_prefix(ok_ty);
+            let z = result_zero_prefix(ok_ty, unit_enums);
             let ret = format!("return {z}scarf.ErrClosedHandle");
             (ret.clone(), ret)
         }
@@ -1029,7 +1103,7 @@ fn emit_sync_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>, m
 
     match f.return_kind() {
         ReturnKind::Result(ok_ty, err_ty) => {
-            let zero_ret = result_zero_prefix(ok_ty);
+            let zero_ret = result_zero_prefix(ok_ty, unit_enums);
             ln!(out, "\tswitch status {{");
             ln!(out, "\tcase scarf.StatusOK:");
             emit_ok_decode(out, ok_ty, &lib_expr, &zero_ret, "frame.OutBuf");
@@ -1082,7 +1156,12 @@ fn emit_sync_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>, m
     ln!(out, "}}\n");
 }
 
-fn emit_async_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>) {
+fn emit_async_func(
+    out: &mut String,
+    f: &FuncDef,
+    receiver: Option<&ObjectDef>,
+    unit_enums: &BTreeSet<String>,
+) {
     let (recv_decl, lib_expr, method_name) = func_signature_parts(f, receiver);
     let mut param_decls = vec!["ctx context.Context".to_string()];
     for p in &f.params {
@@ -1097,7 +1176,7 @@ fn emit_async_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>) 
         TypeRef::Unit => "error".to_string(),
         other => format!("({}, error)", go_type(other)),
     };
-    let zero_ret = result_zero_prefix(ok_ty);
+    let zero_ret = result_zero_prefix(ok_ty, unit_enums);
 
     ln!(
         out,
@@ -1213,10 +1292,10 @@ fn emit_ok_decode(
     }
 }
 
-fn result_zero_prefix(ok_ty: &TypeRef) -> String {
+fn result_zero_prefix(ok_ty: &TypeRef, unit_enums: &BTreeSet<String>) -> String {
     match ok_ty {
         TypeRef::Unit => String::new(),
-        _ => format!("{}, ", go_zero_expr(ok_ty)),
+        _ => format!("{}, ", go_zero_expr(ok_ty, unit_enums)),
     }
 }
 
@@ -1460,14 +1539,30 @@ fn go_return_decl(ty: &TypeRef) -> String {
     }
 }
 
-fn go_zero_expr(ty: &TypeRef) -> String {
+fn go_zero_expr(ty: &TypeRef, unit_enums: &BTreeSet<String>) -> String {
     match ty {
         TypeRef::Scalar(ScalarKind::Bool) => "false".to_string(),
         TypeRef::Scalar(_) => "0".to_string(),
         TypeRef::String => "\"\"".to_string(),
         TypeRef::Pod(n) | TypeRef::Record(n) => format!("{}{{}}", to_pascal(n)),
+        TypeRef::Enum(n) if unit_enums.contains(n) => "0".to_string(),
         _ => "nil".to_string(),
     }
+}
+
+fn collect_unit_enum_names(schema: &Schema) -> BTreeSet<String> {
+    schema
+        .enums
+        .iter()
+        .filter(|en| {
+            !en.variants.is_empty()
+                && en
+                    .variants
+                    .iter()
+                    .all(|v| matches!(v.kind, VariantKind::Unit))
+        })
+        .map(|en| en.name.clone())
+        .collect()
 }
 
 fn default_env_var(lib_name: &str) -> String {

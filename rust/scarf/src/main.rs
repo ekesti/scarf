@@ -101,6 +101,9 @@ struct BundleArgs {
     /// Also discover scarf packages imported only by `*_test.go` files.
     #[arg(long)]
     include_tests: bool,
+    /// Additional local Rust crate directories to link into the same bundle.
+    #[arg(long = "extra-crate")]
+    extra_crates: Vec<PathBuf>,
     /// Reusable Cargo workspace directory for building the bundle cdylib.
     #[arg(long)]
     work_dir: Option<PathBuf>,
@@ -152,6 +155,7 @@ fn run_bundle(args: BundleArgs) -> Result<(), String> {
         embed_gzip: !args.no_gzip,
         build_std: args.build_std,
         include_tests: args.include_tests,
+        extra_crates: args.extra_crates,
         work_dir: args.work_dir,
         runtime_import: args.runtime_import,
         gofmt: !args.no_gofmt,

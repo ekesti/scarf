@@ -229,5 +229,8 @@ pub mod layout {
         assert!(code.contains("(*v.Size).wireEncode(w)"), "{code}");
         assert!(code.contains("(**v.Nested).wireEncode(w)"), "{code}");
         assert!(!code.contains("*v.Align.wireEncode(w)"), "{code}");
+        assert!(code.contains("type Align uint32"), "{code}");
+        assert!(code.contains("AlignStart Align = 0"), "{code}");
+        assert!(code.contains("func (v Align) String() string"), "{code}");
     }
 }

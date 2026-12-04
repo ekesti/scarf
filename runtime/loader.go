@@ -397,6 +397,19 @@ func isGzipData(data []byte) bool {
 }
 
 func extractEmbeddedLib(data []byte, cacheDir string) (string, error) {
+	p, err := extractEmbeddedToDisk(data, cacheDir)
+	if err == nil {
+		return p, nil
+	}
+	// On read-only Linux containers where cacheDir/temp is unwritable, fall
+	// back to an in-memory memfd_create descriptor loaded via /proc/self/fd.
+	if memPath, memErr := extractEmbeddedMemfd(data); memErr == nil {
+		return memPath, nil
+	}
+	return "", err
+}
+
+func extractEmbeddedToDisk(data []byte, cacheDir string) (string, error) {
 	sum := sha256.Sum256(data)
 	hexSum := hex.EncodeToString(sum[:])
 	gzipped := isGzipData(data)
@@ -418,9 +431,13 @@ func extractEmbeddedLib(data []byte, cacheDir string) (string, error) {
 	// embedded library extract once and reuse the same dlopen handle.
 	filename := PlatformLibFilename("scarf")
 	targetPath := filepath.Join(targetDir, filename)
+	digestPath := targetPath + ".sha256"
+
 	if gzipped {
-		if info, err := os.Stat(targetPath); err == nil && !info.IsDir() && info.Size() > 0 {
-			return targetPath, nil
+		if rawDigest, err := os.ReadFile(digestPath); err == nil {
+			if verifyFileSHA256(targetPath, strings.TrimSpace(string(rawDigest))) == nil {
+				return targetPath, nil
+			}
 		}
 	} else if err := verifyFileSHA256(targetPath, hexSum); err == nil {
 		return targetPath, nil
@@ -438,13 +455,15 @@ func extractEmbeddedLib(data []byte, cacheDir string) (string, error) {
 		}
 	}()
 
+	rawHex := hexSum
 	if gzipped {
 		gz, err := gzip.NewReader(bytes.NewReader(data))
 		if err != nil {
 			_ = tmp.Close()
 			return "", fmt.Errorf("scarf: decompress embedded lib: %w", err)
 		}
-		if _, err := io.Copy(tmp, gz); err != nil {
+		h := sha256.New()
+		if _, err := io.Copy(io.MultiWriter(tmp, h), gz); err != nil {
 			_ = gz.Close()
 			_ = tmp.Close()
 			return "", fmt.Errorf("scarf: decompress embedded lib: %w", err)
@@ -453,6 +472,7 @@ func extractEmbeddedLib(data []byte, cacheDir string) (string, error) {
 			_ = tmp.Close()
 			return "", fmt.Errorf("scarf: decompress embedded lib: %w", err)
 		}
+		rawHex = hex.EncodeToString(h.Sum(nil))
 	} else {
 		if _, err := tmp.Write(data); err != nil {
 			_ = tmp.Close()
@@ -468,17 +488,28 @@ func extractEmbeddedLib(data []byte, cacheDir string) (string, error) {
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		// Another process may have extracted (or loaded on Windows) the exact
-		// same content concurrently. Reuse it if present and valid.
-		if gzipped {
-			if info, statErr := os.Stat(targetPath); statErr == nil && !info.IsDir() && info.Size() > 0 {
-				return targetPath, nil
-			}
-		} else if verifyFileSHA256(targetPath, hexSum) == nil {
+		// same content concurrently. Reuse it only if its digest matches.
+		if verifyFileSHA256(targetPath, rawHex) == nil {
 			return targetPath, nil
 		}
 		return "", fmt.Errorf("scarf: install cached lib: %w", err)
 	}
 	cleanupTmp = false
+	if gzipped {
+		// Persist uncompressed SHA-256 atomically so subsequent cache hits
+		// detect truncated or corrupted cached libraries.
+		if dTmp, err := os.CreateTemp(targetDir, filename+".sha256.tmp-*"); err == nil {
+			dPath := dTmp.Name()
+			if _, wErr := dTmp.WriteString(rawHex + "\n"); wErr == nil && dTmp.Close() == nil {
+				if os.Rename(dPath, digestPath) != nil {
+					_ = os.Remove(dPath)
+				}
+			} else {
+				_ = dTmp.Close()
+				_ = os.Remove(dPath)
+			}
+		}
+	}
 	return targetPath, nil
 }
 
