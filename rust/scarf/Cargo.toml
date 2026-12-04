@@ -1,0 +1,25 @@
+[package]
+name = "scarf"
+version.workspace = true
+edition.workspace = true
+description = "Strongly typed Rust-to-Go FFI bindings without cgo"
+repository.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "scarf"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+scarf-macros = { workspace = true, optional = true }
+scarf-schema = { workspace = true, optional = true }
+
+[features]
+default = ["macros"]
+cli = ["codegen"]
+codegen = ["dep:scarf-schema"]
+macros = ["dep:scarf-macros"]
+
+[lints]
+workspace = true

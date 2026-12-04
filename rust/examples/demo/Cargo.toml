@@ -2,11 +2,14 @@
 name = "demo"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rb-abi = { path = "../../rb-abi" }
-rb-macros = { path = "../../rb-macros" }
+scarf.workspace = true
+
+[lints]
+workspace = true

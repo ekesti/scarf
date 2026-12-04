@@ -1,11 +1,23 @@
-# Rust build outputs
-/rust/target/
+# build
+/bin/
+/dist/
+/result*
+/target/
 
-# Go build/test artifacts
+# go
 *.test
 *.out
 coverage.*
+/go.work
+/go.work.sum
 
-# Local tooling
+# local
 /.direnv/
-/result*
+/.devenv/
+/.cache/
+/tmp/
+devenv.local.nix
+
+# editor and os
+.DS_Store
+*.sw[op]

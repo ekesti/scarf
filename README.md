@@ -1,46 +1,192 @@
-# rustbridge
+# scarf
 
-Zero-CGO (`CGO_ENABLED=0`), strongly typed **Rust ↔ `purego`** FFI bridge designed for [Etch](../etch) and standalone Go/Rust projects across Linux, macOS, and Windows (amd64 / arm64).
+Strongly typed Rust-to-Go FFI bindings without `cgo`.
 
-## 核心特性（Phase 0–2 已实现并验证）
+`scarf` generates idiomatic Go packages from annotated Rust modules and calls compiled Rust shared libraries (`cdylib`) at runtime via [`purego`](https://github.com/ebitengine/purego). Go binaries stay `CGO_ENABLED=0`, cross-compile without a C toolchain, and catch Rust panics and ABI mismatches safely across the boundary.
 
-- **单源 Schema 与编译期/运行期 ABI 锁死**：`rb-macros` 与 `rb-gen` 共用 `rb-schema` 解析同一份 `#[rb_macros::bridge]` 模块并计算 FNV-1a 64 位 `SCHEMA_HASH`；加载动态库时首步校验 `(protocol_version, schema_hash)`，并为每个 `#[rb_pod]` 生成运行期 `unsafe.Sizeof` / `unsafe.Alignof` / `unsafe.Offsetof` 布局合约测试。
-- **全 `uintptr` 寄存器 ABI（零反射、热路径零分配）**：所有导出符号走 `purego.SyscallN` + 池化 `CallFrame`，彻底规避 `SyscallN` 混传浮点与平台 struct 按值传递差异。实测 Linux x86_64 标量调用 **~67 ns/op，0 B/op，0 allocs/op**。
-- **双轨数据通道**：
-  - **Track A（Zero-Copy）**：`#[rb_pod]`（`#[repr(C)]` + Go `structs.HostLayout`）切片借用、`&mut [u8]` / `&mut [Pod]` 调用方提供缓冲（配套 `rb.Scratch.WriteWithRetry`）、`OwnedBytes` 零拷贝 Rust 堆视图（`Close()` + `runtime.AddCleanup` 兜底）。
-  - **Track B（Compact Wire）**：紧凑小端二进制编码，支持 `#[rb_record]`、`#[rb_enum]`（含 unit / tuple / struct 变体及 `errors.As` 类型化错误）、`Option<T>`、`Vec<T>`、`String`、`Result<T, E>`。
-- **并发安全对象句柄（`#[rb_object]`）**：Rust 侧基于 `Arc<T>`，Go 侧用读写锁保护 `Borrow`/`Close` 无 use-after-close 竞态。
-- **单槽全局回调蹦床（`#[rb_callback]`）**：整个进程仅占用 **1 个 `purego.NewCallback` 槽位**；支持同步借用 `&dyn Trait`、跨 OS 线程转移所有权 `Box<dyn Trait>`（Rust `Drop` 自动通知 Go 清理）、256B 栈快路径 + 任意大返回透明 drain（不重入回调）、Go 回调 panic 安全回传。
-- **`context.Context` 驱动异步（`#[rb_export(async)]`）**：Rust 后台线程执行并配合 `CancelToken` 响应 Go `ctx.Done()` 协作取消，不阻塞 Go OS 线程；中途取消时自动回收已产出的 `OwnedBytes` / `ObjectHandle` 无泄漏。
-- **跨平台加载与完整性校验**：`LoadOptions` 支持显式路径、环境变量、搜索目录、可执行文件同级与 macOS `.app/Contents/Frameworks`、SHA-256 校验与可选 `Embedded` 内容哈希缓存解压。
+- **No `cgo`, no C headers.** Annotate a Rust module with `#[scarf::bridge]`, generate the Go package, and import it directly.
+- **Rich Rust types in Go.** Supports `#[repr(C)]` POD structs and slices, records, tagged enums, `Option`, `Vec`, `Result<T, E>` (compatible with `errors.As`), thread-safe opaque objects, Go callbacks, and `context.Context`-aware async functions.
+- **Zero-copy where it matters.** Borrow Go slices (`&[u8]`, `&mut [u8]`, `&[Pod]`, `&mut [Pod]`) directly in Rust, return Rust-allocated buffers without copying via `OwnedBytes`, and run scalar/slice hot paths with zero heap allocations.
 
-## 目录结构
+## Quick Start
 
-```text
-rustbridge/
-├── flake.nix                  # 独立 Nix devShell（go_1_27 + rustc/cargo/rustfmt/clippy，CGO_ENABLED=0）
-├── FEASIBILITY_AND_ROADMAP.md # 可行性调研、PureABI-v1 设计与 Phase 0–3 路线图
-├── rust/
-│   ├── rb-abi/                # 零外部依赖 Rust 运行时：Wire、RbBuf、OwnedBytes、Handle、单槽回调与 CancelToken
-│   ├── rb-schema/             # 单一事实来源：syn AST 解析、校验与规范化 SCHEMA_HASH
-│   ├── rb-macros/             # #[rb_macros::bridge] 过程宏
-│   ├── rb-gen/                # Go 绑定与 *_abi_test.go 生成 CLI
-│   └── examples/demo/         # 覆盖全特性的端到端 cdylib 示例
-└── go/
-    ├── runtime/               # 纯 Go 运行时（CGO_ENABLED=0，支持 linux/darwin/windows）
-    └── demo/                  # 由 rb-gen 生成的 Go 绑定、ABI 合约测试与全量行为/压力/基准测试
-```
+### 1. Define a bridge module in Rust
 
-## 快速验证
+Compile your crate as `crate-type = ["cdylib"]` and add `scarf`:
 
 ```sh
-nix develop --command sh -c '
-  set -e
-  cd rust
-  cargo test
-  cargo build --release
-  ./target/release/rb-gen --input examples/demo/src/lib.rs --out ../go/demo --pkg demo --lib demo
-  cd ../go
-  RUSTBRIDGE_TEST_LIB="$(realpath ../rust/target/release/libdemo.so)" CGO_ENABLED=0 go test -v -bench=BenchmarkDemo -benchmem ./...
-'
+cargo add scarf
 ```
+
+```rust
+#[scarf::bridge]
+pub mod math {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use scarf::{CancelToken, OwnedBytes};
+
+    #[scarf(pod)]
+    #[derive(Clone, Copy)]
+    pub struct Vec2 {
+        pub x: f32,
+        pub y: f32,
+    }
+
+    #[scarf(export)]
+    pub enum MathError {
+        DivisionByZero,
+    }
+
+    #[scarf(object)]
+    pub struct Counter {
+        val: AtomicI64,
+    }
+
+    impl Counter {
+        #[scarf(export)]
+        pub fn new(initial: i64) -> Self {
+            Self { val: AtomicI64::new(initial) }
+        }
+
+        #[scarf(export)]
+        pub fn add(&self, delta: i64) -> i64 {
+            self.val.fetch_add(delta, Ordering::SeqCst) + delta
+        }
+    }
+
+    #[scarf(export)]
+    pub fn dot_sum(points: &[Vec2]) -> f64 {
+        points.iter().map(|p| f64::from(p.x * p.x + p.y * p.y)).sum()
+    }
+
+    #[scarf(export)]
+    pub fn divide(a: f64, b: f64) -> Result<f64, MathError> {
+        if b == 0.0 {
+            return Err(MathError::DivisionByZero);
+        }
+        Ok(a / b)
+    }
+
+    #[scarf(export(async))]
+    pub fn generate(len: usize, cancel: CancelToken) -> Result<OwnedBytes, String> {
+        if cancel.is_canceled() {
+            return Err("canceled".to_string());
+        }
+        Ok(OwnedBytes::new(vec![0x2a; len]))
+    }
+}
+```
+
+### 2. Build the shared library and generate Go bindings
+
+Generate bindings using the `scarf` CLI:
+
+```sh
+cargo install scarf --features cli
+cargo build --release -p mylib
+scarf --input src/lib.rs --out ../go/math --pkg math --lib mylib
+```
+
+Or generate directly from `build.rs` with `scarf = { version = "...", features = ["codegen"] }` under `[build-dependencies]`:
+
+```rust
+let mut opts = scarf::codegen::GenerateOptions::new("src/lib.rs", "../go/math", "math");
+opts.lib_name = "mylib".into();
+scarf::codegen::generate(&opts)?;
+```
+
+Code generation outputs `<pkg>_gen.go` along with `<pkg>_abi_test.go`, which verifies the loaded library's schema hash and every `#[scarf(pod)]` struct's size, alignment, and field offsets against Rust at test time.
+
+### 3. Call it from pure Go (`CGO_ENABLED=0`)
+
+```sh
+go get github.com/ekesti/scarf
+```
+
+```go
+lib, err := math.Open("./target/release/libmylib.so")
+if err != nil {
+	log.Fatal(err)
+}
+defer lib.Close()
+
+sum := lib.DotSum([]math.Vec2{{X: 3, Y: 4}, {X: 1, Y: 2}})
+
+counter := lib.NewCounter(10)
+defer counter.Close()
+total := counter.Add(5)
+
+_, err = lib.Divide(10, 0)
+var divZero math.MathErrorDivisionByZero
+if errors.As(err, &divZero) {
+	// Typed Rust error matched in Go
+}
+
+ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+defer cancel()
+buf, err := lib.Generate(ctx, 4096)
+if err == nil {
+	defer buf.Close()
+	_ = buf.Bytes() // Zero-copy view into Rust memory
+}
+```
+
+See [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](examples/demo/demo_test.go) for a complete runnable example covering records, callbacks, in-place buffers, cancellation, and panic handling.
+
+## Supported Types
+
+| Rust | Go | Notes |
+| --- | --- | --- |
+| `bool`, `i8..i64`, `u8..u64`, `isize`, `usize`, `f32`, `f64` | Matching Go primitives | Passed directly in registers; zero heap allocations |
+| `&str`, `&[u8]`, `&mut [u8]` | `string`, `[]byte` | Zero-copy borrow for the duration of the call |
+| `#[scarf(pod)] struct`, `&[Pod]`, `&mut [Pod]` | `struct` (`structs.HostLayout`), `[]Pod` | Verified size, alignment, and field offsets |
+| `scarf::OwnedBytes` | `*runtime.OwnedBytes` | Zero-copy Rust-owned buffer; release with `Close()` |
+| `String`, `Vec<T>`, `Option<T>` | `string`, `[]T`, `*T` | Value-copied across the boundary |
+| `#[scarf(record)] struct` | `struct` | Arbitrary nested value types |
+| `#[scarf(export)] enum` | Sealed interface + variant structs | Supports unit, tuple, and struct variants; implements `error` when used in `Result` |
+| `#[scarf(object)] struct` | `*Object` with `Close()` | Backed by `Arc<T>`; safe for concurrent Go calls |
+| `#[scarf(callback)] trait` | Go `interface` | Borrowed (`&dyn Trait`) or owned (`Box<dyn Trait>`) across Rust threads |
+| `Result<T, E>` | `(T, error)` | Rust panics also return `*runtime.PanicError` instead of aborting the process |
+| `#[scarf(export(async))]` (+ optional `CancelToken`) | `(ctx context.Context, ...) (T, error)` | Runs on a Rust worker thread without pinning a Go OS thread |
+
+## Loading Shared Libraries
+
+`OpenWithOptions` resolves the shared library in the following order:
+
+1. `LoadOptions.Path` (explicit file path)
+2. Environment variable named by `LoadOptions.EnvVar`
+3. Directories listed in `LoadOptions.SearchDirs`
+4. Next to the Go executable (and `../Frameworks` inside macOS `.app` bundles)
+5. `LoadOptions.Embedded` bytes extracted to a SHA-256-keyed cache directory
+
+When `LoadOptions.ExpectedSHA256` is set, the file digest is verified before loading. On every open, `scarf` checks the library's protocol version and schema hash and fails fast if the Go bindings and compiled `cdylib` do not match.
+
+## Benchmarks
+
+Measured on Linux `amd64` (AMD Ryzen 7 PRO 8840HS) with `CGO_ENABLED=0` via `just bench`:
+
+| Benchmark | Time | Memory | Allocations |
+| --- | ---: | ---: | ---: |
+| `AddF64` (scalar float64 call) | 66.9 ns/op | 0 B/op | 0 allocs/op |
+| `SumPod` (zero-copy slice of 256 `Vec2`) | 377.7 ns/op | 0 B/op | 0 allocs/op |
+| `RunWithBorrowedCallback` (Go -> Rust -> Go round-trip) | 917.1 ns/op | 328 B/op | 9 allocs/op |
+
+## Platforms & Requirements
+
+- **Targets:** 64-bit Linux, macOS, and Windows (`amd64` and `arm64`).
+- **Go:** 1.24+ (uses `structs.HostLayout` and `runtime.AddCleanup`).
+- **Rust:** Edition 2024.
+
+## Development
+
+The repository includes a [`devenv`](https://devenv.sh) + `direnv` setup and a [`Justfile`](Justfile):
+
+```sh
+direnv allow
+just check   # format check, clippy, go vet, macOS/Windows cross-build, Rust & Go tests
+just gen     # regenerate examples/demo bindings from rust/examples/demo/src/lib.rs
+just bench   # run Go benchmarks against release cdylib
+```
+
+## License
+
+[MIT](LICENSE). Made by [Ray](https://github.com/so1ve) & [Ekesti Labs](https://github.com/ekesti) with ♥️

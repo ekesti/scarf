@@ -1,18 +1,18 @@
-#[rb_macros::bridge]
+#[scarf::bridge]
 pub mod demo {
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::time::Duration;
 
-    use rb_abi::{CancelToken, OwnedBytes};
+    use scarf::{CancelToken, OwnedBytes};
 
-    #[rb_pod]
+    #[scarf(pod)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Vec2 {
         pub x: f32,
         pub y: f32,
     }
 
-    #[rb_pod]
+    #[scarf(pod)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Rect {
         pub origin: Vec2,
@@ -20,7 +20,7 @@ pub mod demo {
         pub flags: u32,
     }
 
-    #[rb_record]
+    #[scarf(record)]
     #[derive(Clone, Debug, PartialEq)]
     pub struct Profile {
         pub name: String,
@@ -29,57 +29,57 @@ pub mod demo {
         pub bounds: Rect,
     }
 
-    #[rb_enum]
-    #[derive(Clone, Debug, PartialEq)]
+    #[scarf(export)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub enum Shape {
         Empty,
         Circle(f64),
         Box { width: f64, height: f64 },
     }
 
-    #[rb_enum]
+    #[scarf(export)]
     #[derive(Clone, Debug, PartialEq)]
     pub enum MathError {
         DivisionByZero,
         NegativeInput { value: f64 },
     }
 
-    #[rb_callback]
+    #[scarf(callback)]
     pub trait ProgressListener: Send + Sync {
         fn on_step(&self, step: u32, label: &str) -> bool;
         fn transform_blob(&self, data: &[u8]) -> Vec<u8>;
     }
 
-    #[rb_object]
+    #[scarf(object)]
     pub struct Counter {
         val: AtomicI64,
     }
 
     impl Counter {
-        #[rb_export]
+        #[scarf(export)]
         pub fn new(initial: i64) -> Self {
             Self {
                 val: AtomicI64::new(initial),
             }
         }
 
-        #[rb_export]
+        #[scarf(export)]
         pub fn add(&self, delta: i64) -> i64 {
             self.val.fetch_add(delta, Ordering::SeqCst) + delta
         }
 
-        #[rb_export]
+        #[scarf(export)]
         pub fn get(&self) -> i64 {
             self.val.load(Ordering::SeqCst)
         }
 
-        #[rb_export]
-        pub fn merge_from(&self, other: &Counter) -> i64 {
+        #[scarf(export)]
+        pub fn merge_from(&self, other: &Self) -> i64 {
             let v = other.get();
             self.add(v)
         }
 
-        #[rb_export(async)]
+        #[scarf(export(async))]
         pub fn add_async(&self, delta: i64, delay_ms: u64) -> i64 {
             if delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
@@ -88,19 +88,19 @@ pub mod demo {
         }
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn add_f64(a: f64, b: f64) -> f64 {
         a + b
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn sum_pod(points: &[Vec2]) -> f64 {
         points.iter().fold(0.0, |acc, p| {
             acc + f64::from(p.x) * f64::from(p.x) + f64::from(p.y) * f64::from(p.y)
         })
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn scale_pod_in_place(points: &mut [Vec2], factor: f32) {
         for p in points {
             p.x *= factor;
@@ -108,7 +108,7 @@ pub mod demo {
         }
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn xor_into(src: &[u8], key: u8, dst: &mut [u8]) -> Result<usize, String> {
         if dst.len() < src.len() {
             return Err(format!(
@@ -125,7 +125,7 @@ pub mod demo {
 
     /// Writes `count` pattern bytes into `dst` when `dst.len() >= count`.
     /// Always returns `count` so callers can retry with a grown Scratch buffer.
-    #[rb_export]
+    #[scarf(export)]
     pub fn fill_pattern_into(count: usize, dst: &mut [u8]) -> usize {
         if dst.len() >= count {
             for (i, b) in dst[..count].iter_mut().enumerate() {
@@ -135,7 +135,7 @@ pub mod demo {
         count
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn make_owned_gradient(len: usize) -> OwnedBytes {
         let mut v = Vec::with_capacity(len);
         for i in 0..len {
@@ -144,12 +144,12 @@ pub mod demo {
         OwnedBytes::new(v)
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn echo_profile(profile: Profile) -> Profile {
         profile
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn shape_area(shape: Shape) -> f64 {
         match shape {
             Shape::Empty => 0.0,
@@ -158,7 +158,7 @@ pub mod demo {
         }
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn make_shape(kind: u32, a: f64, b: f64) -> Shape {
         match kind {
             1 => Shape::Circle(a),
@@ -170,7 +170,7 @@ pub mod demo {
         }
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn safe_div(a: f64, b: f64) -> Result<f64, MathError> {
         if b == 0.0 {
             return Err(MathError::DivisionByZero);
@@ -181,17 +181,17 @@ pub mod demo {
         Ok(a / b)
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn greet(name: &str) -> String {
         format!("hello, {name}!")
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn trigger_panic(msg: &str) -> Result<i32, String> {
         panic!("intentional panic: {msg}");
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn run_with_borrowed_callback(steps: u32, listener: &dyn ProgressListener) -> u32 {
         let mut done = 0;
         for step in 1..=steps {
@@ -204,12 +204,12 @@ pub mod demo {
         done
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn transform_via_callback(data: &[u8], listener: &dyn ProgressListener) -> Vec<u8> {
         listener.transform_blob(data)
     }
 
-    #[rb_export]
+    #[scarf(export)]
     pub fn run_on_worker_thread(steps: u32, listener: Box<dyn ProgressListener>) -> u32 {
         std::thread::spawn(move || {
             let mut done = 0;
@@ -225,7 +225,7 @@ pub mod demo {
         .unwrap_or(0)
     }
 
-    #[rb_export(async)]
+    #[scarf(export(async))]
     pub fn compute_async(steps: u32, delay_ms: u64, cancel: CancelToken) -> Result<u64, String> {
         let mut sum = 0u64;
         for i in 1..=steps {
@@ -240,7 +240,7 @@ pub mod demo {
         Ok(sum)
     }
 
-    #[rb_export(async)]
+    #[scarf(export(async))]
     pub fn compute_async_owned_bytes(
         len: usize,
         delay_ms: u64,
@@ -255,7 +255,7 @@ pub mod demo {
         Ok(make_owned_gradient(len))
     }
 
-    #[rb_export(async)]
+    #[scarf(export(async))]
     pub fn async_with_listener(
         steps: u32,
         listener: Box<dyn ProgressListener>,
@@ -274,7 +274,7 @@ pub mod demo {
         Ok(done)
     }
 
-    #[rb_export(async)]
+    #[scarf(export(async))]
     pub fn async_panic(msg: String) -> Result<u32, String> {
         panic!("async boom: {msg}");
     }
@@ -282,7 +282,7 @@ pub mod demo {
 
 #[cfg(test)]
 mod tests {
-    use super::demo::*;
+    use super::demo::{Counter, MathError, add_f64, safe_div};
 
     #[test]
     fn rust_side_works_natively() {

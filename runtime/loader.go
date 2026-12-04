@@ -1,0 +1,353 @@
+package runtime
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"unsafe"
+)
+
+// LoadOptions configures how a Rust cdylib is located, verified, and loaded.
+type LoadOptions struct {
+	Path           string
+	Name           string
+	EnvVar         string
+	SearchDirs     []string
+	ExpectedSHA256 string
+	Embedded       []byte
+	CacheDir       string
+}
+
+type Library struct {
+	mu                 sync.Mutex
+	handle             uintptr
+	path               string
+	abiInfo            ABIInfo
+	podLayouts         []PodLayout
+	symFree            uintptr
+	symCancelToken     uintptr
+	symDropCancelToken uintptr
+	closed             bool
+}
+
+func PlatformLibFilename(stem string) string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "lib" + stem + ".dylib"
+	case "windows":
+		return stem + ".dll"
+	default:
+		return "lib" + stem + ".so"
+	}
+}
+
+func Open(opts LoadOptions, wantProtocol uint32, wantSchemaHash uint64) (*Library, error) {
+	path, err := resolveLibraryPath(opts)
+	if err != nil {
+		return nil, err
+	}
+	if opts.ExpectedSHA256 != "" {
+		if err := verifyFileSHA256(path, opts.ExpectedSHA256); err != nil {
+			return nil, err
+		}
+	}
+
+	h, err := openSharedLib(path)
+	if err != nil {
+		return nil, fmt.Errorf("scarf: open %q: %w", path, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = closeSharedLib(h)
+		}
+	}()
+
+	reqSym := func(name string) (uintptr, error) {
+		sym, err := lookupSymbol(h, name)
+		if err != nil {
+			return 0, fmt.Errorf("scarf: lookup %s in %q: %w", name, path, err)
+		}
+		return sym, nil
+	}
+
+	symInfo, err := reqSym("__scarf_abi_info")
+	if err != nil {
+		return nil, err
+	}
+	symPod, err := reqSym("__scarf_pod_layout")
+	if err != nil {
+		return nil, err
+	}
+	symFree, err := reqSym("__scarf_free")
+	if err != nil {
+		return nil, err
+	}
+	symSetTramp, err := reqSym("__scarf_set_trampoline")
+	if err != nil {
+		return nil, err
+	}
+	symCancelToken, err := reqSym("__scarf_cancel_token")
+	if err != nil {
+		return nil, err
+	}
+	symDropCancelToken, err := reqSym("__scarf_drop_cancel_token")
+	if err != nil {
+		return nil, err
+	}
+
+	var info ABIInfo
+	call1(symInfo, uintptr(unsafe.Pointer(&info)))
+	runtime.KeepAlive(&info)
+
+	if info.ProtocolVersion != wantProtocol {
+		return nil, fmt.Errorf(
+			"scarf: protocol version mismatch in %q: got %d, want %d",
+			path, info.ProtocolVersion, wantProtocol,
+		)
+	}
+	if info.SchemaHash != wantSchemaHash {
+		return nil, fmt.Errorf(
+			"scarf: schema hash mismatch in %q: got 0x%016x, want 0x%016x (regenerate bindings or rebuild cdylib)",
+			path, info.SchemaHash, wantSchemaHash,
+		)
+	}
+
+	call1(symSetTramp, GlobalTrampolineAddr())
+
+	layouts := make([]PodLayout, 0, info.PodCount)
+	for i := range info.PodCount {
+		var raw rawPodLayout
+		ok := call2(symPod, uintptr(i), uintptr(unsafe.Pointer(&raw)))
+		runtime.KeepAlive(&raw)
+		if ok == 0 {
+			break
+		}
+		layouts = append(layouts, decodePodLayout(raw))
+	}
+
+	committed = true
+	return &Library{
+		handle:             h,
+		path:               path,
+		abiInfo:            info,
+		podLayouts:         layouts,
+		symFree:            symFree,
+		symCancelToken:     symCancelToken,
+		symDropCancelToken: symDropCancelToken,
+	}, nil
+}
+
+func foreignString(ptr, n uintptr) string {
+	if ptr == 0 || n == 0 {
+		return ""
+	}
+	return string(unsafe.Slice((*byte)(foreignPtr(ptr)), n))
+}
+
+func decodePodLayout(raw rawPodLayout) PodLayout {
+	var fields []PodFieldLayout
+	if raw.fieldsPtr != 0 && raw.fieldsLen > 0 {
+		rawFields := unsafe.Slice((*rawPodFieldLayout)(foreignPtr(raw.fieldsPtr)), raw.fieldsLen)
+		fields = make([]PodFieldLayout, len(rawFields))
+		for i, rf := range rawFields {
+			fields[i] = PodFieldLayout{Name: foreignString(rf.namePtr, rf.nameLen), Offset: rf.offset}
+		}
+	}
+	return PodLayout{
+		Name:   foreignString(raw.namePtr, raw.nameLen),
+		Size:   raw.size,
+		Align:  raw.align,
+		Fields: fields,
+	}
+}
+
+func (l *Library) Path() string { return l.path }
+
+func (l *Library) ABIInfo() ABIInfo { return l.abiInfo }
+
+func (l *Library) PodLayouts() []PodLayout {
+	out := make([]PodLayout, len(l.podLayouts))
+	copy(out, l.podLayouts)
+	return out
+}
+
+func (l *Library) Sym(name string) (uintptr, error) {
+	l.mu.Lock()
+	h := l.handle
+	closed := l.closed
+	l.mu.Unlock()
+	if closed || h == 0 {
+		return 0, fmt.Errorf("scarf: library is closed")
+	}
+	sym, err := lookupSymbol(h, name)
+	if err != nil {
+		return 0, fmt.Errorf("scarf: lookup symbol %q in %q: %w", name, l.path, err)
+	}
+	return sym, nil
+}
+
+func (l *Library) FreeBuf(buf Buf) {
+	if buf.Ptr != 0 && buf.Cap != 0 {
+		call3(l.symFree, buf.Ptr, buf.Len, buf.Cap)
+	}
+}
+
+func (l *Library) TakePanic(buf Buf) *PanicError {
+	msg := string(buf.Bytes())
+	l.FreeBuf(buf)
+	if msg == "" {
+		msg = "rust panic"
+	}
+	return &PanicError{Message: msg}
+}
+
+func (l *Library) TakeOwnedBytes(buf Buf) *OwnedBytes {
+	return newOwnedBytes(l, buf)
+}
+
+func (l *Library) CancelToken(handle uint64) {
+	if handle != 0 && l.symCancelToken != 0 {
+		call1(l.symCancelToken, uintptr(handle))
+	}
+}
+
+func (l *Library) DropCancelToken(handle uint64) {
+	if handle != 0 && l.symDropCancelToken != 0 {
+		call1(l.symDropCancelToken, uintptr(handle))
+	}
+}
+
+func (l *Library) Close() error {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil
+	}
+	l.closed = true
+	h := l.handle
+	l.handle = 0
+	l.mu.Unlock()
+	return closeSharedLib(h)
+}
+
+func resolveLibraryPath(opts LoadOptions) (string, error) {
+	if opts.Path != "" {
+		return opts.Path, nil
+	}
+	if opts.EnvVar != "" {
+		if v := os.Getenv(opts.EnvVar); v != "" {
+			return v, nil
+		}
+	}
+	if opts.Name == "" {
+		return "", fmt.Errorf("scarf: either LoadOptions.Path or LoadOptions.Name must be set")
+	}
+	filename := PlatformLibFilename(opts.Name)
+	var tried []string
+
+	check := func(candidate string) (string, bool) {
+		tried = append(tried, candidate)
+		info, err := os.Stat(candidate)
+		return candidate, err == nil && !info.IsDir()
+	}
+
+	for _, dir := range opts.SearchDirs {
+		if p, ok := check(filepath.Join(dir, filename)); ok {
+			return p, nil
+		}
+	}
+
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		if p, ok := check(filepath.Join(exeDir, filename)); ok {
+			return p, nil
+		}
+		if runtime.GOOS == "darwin" {
+			if p, ok := check(filepath.Join(exeDir, "..", "Frameworks", filename)); ok {
+				return p, nil
+			}
+		}
+	}
+
+	if len(opts.Embedded) > 0 {
+		return extractEmbeddedLib(opts.Embedded, filename, opts.CacheDir)
+	}
+
+	return "", fmt.Errorf("scarf: library %q not found (tried: %s)", filename, strings.Join(tried, ", "))
+}
+
+func extractEmbeddedLib(data []byte, filename, cacheDir string) (string, error) {
+	sum := sha256.Sum256(data)
+	hexSum := hex.EncodeToString(sum[:])
+
+	baseDir := cacheDir
+	if baseDir == "" {
+		var err error
+		baseDir, err = os.UserCacheDir()
+		if err != nil {
+			baseDir = os.TempDir()
+		}
+		baseDir = filepath.Join(baseDir, "scarf")
+	}
+	targetDir := filepath.Join(baseDir, hexSum[:16])
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return "", fmt.Errorf("scarf: create cache dir %q: %w", targetDir, err)
+	}
+	targetPath := filepath.Join(targetDir, filename)
+	if err := verifyFileSHA256(targetPath, hexSum); err == nil {
+		return targetPath, nil
+	}
+
+	tmp, err := os.CreateTemp(targetDir, filename+".tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("scarf: create temp lib: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("scarf: write temp lib: %w", err)
+	}
+	if err := tmp.Chmod(0o755); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("scarf: chmod temp lib: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("scarf: close temp lib: %w", err)
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return "", fmt.Errorf("scarf: install cached lib: %w", err)
+	}
+	cleanupTmp = false
+	return targetPath, nil
+}
+
+func verifyFileSHA256(path, wantHex string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if !strings.EqualFold(got, strings.TrimSpace(wantHex)) {
+		return fmt.Errorf("scarf: sha256 mismatch for %q: got %s, want %s", path, got, wantHex)
+	}
+	return nil
+}
