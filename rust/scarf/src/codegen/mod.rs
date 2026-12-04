@@ -22,6 +22,9 @@ pub struct GenerateOptions {
     /// 6 build-tagged `<pkg>_embed_<os>_<arch>.go` files that register embedded
     /// bytes via `SetDefaultOptions(scarf.WithEmbedded(...))`.
     pub embed_dir: Option<String>,
+    /// When true (with `embed_dir`), embed gzip-compressed `<lib>.gz` files
+    /// instead of raw binaries; `scarf/runtime` decompresses them on demand.
+    pub embed_gzip: bool,
     pub runtime_import: String,
     pub gofmt: bool,
 }
@@ -41,6 +44,7 @@ impl GenerateOptions {
             lib_name,
             module: None,
             embed_dir: None,
+            embed_gzip: false,
             runtime_import: DEFAULT_RUNTIME_IMPORT.to_string(),
             gofmt: true,
         }
@@ -89,6 +93,7 @@ pub fn generate(opts: &GenerateOptions) -> Result<(), String> {
                 &dir,
                 os,
                 arch,
+                opts.embed_gzip,
             );
             let embed_path = opts
                 .out_dir
@@ -139,10 +144,24 @@ mod tests {
             "libs",
             "linux",
             "amd64",
+            false,
         );
-        assert!(linux.contains("//go:build linux && amd64"));
+        assert!(linux.contains("//go:build linux && amd64 && !scarf_noembed"));
         assert!(linux.contains("//go:embed libs/linux_amd64/libmylib.so"));
         assert!(linux.contains("SetDefaultOptions(scarf.WithEmbedded(embeddedLib))"));
+
+        let linux_gz = generate_embed_file(
+            "math",
+            "math",
+            "mylib",
+            "github.com/ekesti/scarf/runtime",
+            "libs",
+            "linux",
+            "amd64",
+            true,
+        );
+        assert!(linux_gz.contains("//go:build linux && amd64 && !scarf_noembed"));
+        assert!(linux_gz.contains("//go:embed libs/linux_amd64/libmylib.so.gz"));
 
         let mac = generate_embed_file(
             "math",
@@ -152,6 +171,7 @@ mod tests {
             "libs",
             "darwin",
             "arm64",
+            false,
         );
         assert!(mac.contains("//go:embed libs/darwin_arm64/libmylib.dylib"));
 
@@ -163,7 +183,8 @@ mod tests {
             "libs",
             "windows",
             "amd64",
+            true,
         );
-        assert!(win.contains("//go:embed libs/windows_amd64/mylib.dll"));
+        assert!(win.contains("//go:embed libs/windows_amd64/mylib.dll.gz"));
     }
 }

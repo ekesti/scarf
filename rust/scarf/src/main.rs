@@ -19,6 +19,7 @@ fn parse_args() -> Result<GenerateOptions, String> {
     let mut lib_name = None;
     let mut module = None;
     let mut embed_dir = None;
+    let mut embed_gzip = false;
     let mut runtime_import = DEFAULT_RUNTIME_IMPORT.to_string();
     let mut gofmt = true;
 
@@ -36,6 +37,7 @@ fn parse_args() -> Result<GenerateOptions, String> {
                         .ok_or_else(|| "--embed-dir requires a value".to_string())?,
                 );
             }
+            "--embed-gzip" => embed_gzip = true,
             "--runtime-import" => {
                 runtime_import = it
                     .next()
@@ -44,7 +46,7 @@ fn parse_args() -> Result<GenerateOptions, String> {
             "--no-gofmt" => gofmt = false,
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: scarf --input <lib.rs> --out <dir> --pkg <go_pkg> [--lib <name>] [--module <mod>] [--embed-dir <rel_dir>] [--runtime-import <import>] [--no-gofmt]"
+                    "Usage: scarf --input <lib.rs> --out <dir> --pkg <go_pkg> [--lib <name>] [--module <mod>] [--embed-dir <rel_dir>] [--embed-gzip] [--runtime-import <import>] [--no-gofmt]"
                 );
                 process::exit(0);
             }
@@ -64,6 +66,7 @@ fn parse_args() -> Result<GenerateOptions, String> {
         lib_name,
         module,
         embed_dir,
+        embed_gzip,
         runtime_import,
         gofmt,
     })

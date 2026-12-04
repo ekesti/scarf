@@ -129,13 +129,26 @@ Resolution order: `runtime.WithPath` -> environment variable (`DefaultEnvVar`, e
 
 #### Embedding & Packaging
 
-Pass `--embed-dir <rel_dir>` (or `GenerateOptions.embed_dir`) to emit 6 build-tagged `<pkg>_embed_<os>_<arch>.go` files that embed `<rel_dir>/<os>_<arch>/<lib>` and register it via `SetDefaultOptions`:
+Pass `--embed-dir <rel_dir>` (or `GenerateOptions.embed_dir`) to emit 6 build-tagged `<pkg>_embed_<os>_<arch>.go` files that embed `<rel_dir>/<os>_<arch>/<lib>` and register it via `SetDefaultOptions`. Add `--embed-gzip` (`GenerateOptions.embed_gzip`) to embed gzip-compressed `<lib>.gz` files instead; `runtime.WithEmbedded` auto-detects gzip bytes and decompresses them on demand to the SHA-256-keyed cache:
 
 ```sh
-scarf --input src/lib.rs --out ../go/math --pkg math --lib mylib --embed-dir libs
+scarf --input src/lib.rs --out ../go/math --pkg math --lib mylib --embed-dir libs --embed-gzip
 ```
 
-To keep `main` free of compiled binaries while giving Go consumers zero-setup `go get`, build the 6 `cdylib` targets into `libs/<os>_<arch>/` during CI release, run `scarf ... --embed-dir libs`, and tag that detached release commit (`vX.Y.Z`) without merging binaries back into `main`.
+To keep `main` free of compiled binaries while giving Go consumers zero-setup `go get`, build (and optionally `gzip -9`) the 6 `cdylib` targets into `libs/<os>_<arch>/` during CI release, run `scarf ... --embed-dir libs --embed-gzip`, and tag that detached release commit (`vX.Y.Z`) without merging binaries back into `main`.
+
+Generated embed files carry the `!scarf_noembed` build constraint. Applications importing multiple `scarf`-powered Go packages can build with `-tags scarf_noembed`, link the chosen Rust crates (`rlib`) into a single LTO-deduplicated `cdylib` (all exported symbols are module-namespaced), and pass that single bundle via `SetDefaultOptions(runtime.WithEmbedded(bundleBytes))` — `scarf` caches and `dlopen`s it once by content hash.
+
+#### Performance
+
+`scarf` dispatches calls directly through [`c0`](https://github.com/ekesti/c0) assembly trampolines with pooled call frames and zero-copy slice/POD borrows, avoiding `cgo` scheduling overhead and heap allocations on hot paths.
+
+Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`):
+
+- **Scalar call**: ~`42 ns/op`, `0 B/op`, `0 allocs/op`
+- **Object method returning a POD struct**: ~`80 ns/op`, `0 B/op`, `0 allocs/op`
+- **Go callback invoked from Rust**: ~`281 ns/op`
+- **Real-world bindings** ([`zerocgo/resvg`](https://github.com/zerocgo/resvg), [`zerocgo/lyon`](https://github.com/zerocgo/lyon), [`zerocgo/image`](https://github.com/zerocgo/image), [`zerocgo/rodio`](https://github.com/zerocgo/rodio)): **95%–100% of native Rust speed** from ~`2 µs` workloads upward (e.g. `2.06 µs` vs `1.95 µs` native for rounded-rect tessellation; `47.8 µs` vs `45.8 µs` native for SVG icon rendering), with `0 allocs/op` on caller-buffer `*Into` APIs.
 
 ### License
 

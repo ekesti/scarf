@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
@@ -137,7 +139,7 @@ func TestExtractEmbeddedAndVerifySHA256(t *testing.T) {
 	sum := sha256.Sum256(payload)
 	hexSum := hex.EncodeToString(sum[:])
 
-	p1, err := extractEmbeddedLib(payload, "libtest.so", cacheDir)
+	p1, err := extractEmbeddedLib(payload, cacheDir)
 	if err != nil {
 		t.Fatalf("extractEmbeddedLib: %v", err)
 	}
@@ -145,7 +147,7 @@ func TestExtractEmbeddedAndVerifySHA256(t *testing.T) {
 		t.Fatalf("verifyFileSHA256: %v", err)
 	}
 	// Second call hits cache idempotently.
-	p2, err := extractEmbeddedLib(payload, "libtest.so", cacheDir)
+	p2, err := extractEmbeddedLib(payload, cacheDir)
 	if err != nil || p2 != p1 {
 		t.Fatalf("second extract = (%q, %v), want %q", p2, err, p1)
 	}
@@ -155,5 +157,39 @@ func TestExtractEmbeddedAndVerifySHA256(t *testing.T) {
 	}
 	if err := verifyFileSHA256(filepath.Join(cacheDir, "tampered"), hexSum); err == nil {
 		t.Fatal("expected sha256 mismatch error")
+	}
+}
+
+func TestExtractEmbeddedGzip(t *testing.T) {
+	cacheDir := t.TempDir()
+	raw := []byte("fake-gzip-shared-lib-payload-1234567890")
+	rawSum := sha256.Sum256(raw)
+	rawHex := hex.EncodeToString(rawSum[:])
+
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	if _, err := gw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	p1, err := extractEmbeddedLib(gzBuf.Bytes(), cacheDir)
+	if err != nil {
+		t.Fatalf("extractEmbeddedLib(gzip): %v", err)
+	}
+	if err := verifyFileSHA256(p1, rawHex); err != nil {
+		t.Fatalf("decompressed sha256 mismatch: %v", err)
+	}
+	// Cache hit without re-decompressing.
+	p2, err := extractEmbeddedLib(gzBuf.Bytes(), cacheDir)
+	if err != nil || p2 != p1 {
+		t.Fatalf("second extract = (%q, %v), want %q", p2, err, p1)
+	}
+
+	// Corrupt gzip payload returns an error.
+	if _, err := extractEmbeddedLib([]byte{0x1f, 0x8b, 0x08, 0x00, 0xff}, cacheDir); err == nil {
+		t.Fatal("expected error for corrupt gzip data")
 	}
 }

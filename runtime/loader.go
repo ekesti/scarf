@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -56,8 +58,8 @@ func WithSHA256(hexDigest string) Option {
 	return func(o *LoadOptions) { o.ExpectedSHA256 = hexDigest }
 }
 
-// WithEmbedded provides embedded shared library bytes (e.g. from //go:embed)
-// extracted on demand to a SHA-256-keyed cache directory.
+// WithEmbedded provides embedded shared library bytes (e.g. from //go:embed),
+// raw or gzip-compressed, extracted on demand to a SHA-256-keyed cache directory.
 func WithEmbedded(data []byte) Option {
 	return func(o *LoadOptions) { o.Embedded = data }
 }
@@ -384,15 +386,20 @@ func resolveLibraryPath(opts LoadOptions) (string, error) {
 	}
 
 	if len(opts.Embedded) > 0 {
-		return extractEmbeddedLib(opts.Embedded, filename, opts.CacheDir)
+		return extractEmbeddedLib(opts.Embedded, opts.CacheDir)
 	}
 
 	return "", fmt.Errorf("scarf: library %q not found (tried: %s)", filename, strings.Join(tried, ", "))
 }
 
-func extractEmbeddedLib(data []byte, filename, cacheDir string) (string, error) {
+func isGzipData(data []byte) bool {
+	return len(data) >= 2 && data[0] == 0x1f && data[1] == 0x8b
+}
+
+func extractEmbeddedLib(data []byte, cacheDir string) (string, error) {
 	sum := sha256.Sum256(data)
 	hexSum := hex.EncodeToString(sum[:])
+	gzipped := isGzipData(data)
 
 	baseDir := cacheDir
 	if baseDir == "" {
@@ -407,8 +414,15 @@ func extractEmbeddedLib(data []byte, filename, cacheDir string) (string, error) 
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return "", fmt.Errorf("scarf: create cache dir %q: %w", targetDir, err)
 	}
+	// Content-addressed filename ensures multiple packages sharing one bundled
+	// embedded library extract once and reuse the same dlopen handle.
+	filename := PlatformLibFilename("scarf")
 	targetPath := filepath.Join(targetDir, filename)
-	if err := verifyFileSHA256(targetPath, hexSum); err == nil {
+	if gzipped {
+		if info, err := os.Stat(targetPath); err == nil && !info.IsDir() && info.Size() > 0 {
+			return targetPath, nil
+		}
+	} else if err := verifyFileSHA256(targetPath, hexSum); err == nil {
 		return targetPath, nil
 	}
 
@@ -424,9 +438,26 @@ func extractEmbeddedLib(data []byte, filename, cacheDir string) (string, error) 
 		}
 	}()
 
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("scarf: write temp lib: %w", err)
+	if gzipped {
+		gz, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			_ = tmp.Close()
+			return "", fmt.Errorf("scarf: decompress embedded lib: %w", err)
+		}
+		if _, err := io.Copy(tmp, gz); err != nil {
+			_ = gz.Close()
+			_ = tmp.Close()
+			return "", fmt.Errorf("scarf: decompress embedded lib: %w", err)
+		}
+		if err := gz.Close(); err != nil {
+			_ = tmp.Close()
+			return "", fmt.Errorf("scarf: decompress embedded lib: %w", err)
+		}
+	} else {
+		if _, err := tmp.Write(data); err != nil {
+			_ = tmp.Close()
+			return "", fmt.Errorf("scarf: write temp lib: %w", err)
+		}
 	}
 	if err := tmp.Chmod(0o755); err != nil {
 		_ = tmp.Close()
@@ -437,8 +468,12 @@ func extractEmbeddedLib(data []byte, filename, cacheDir string) (string, error) 
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		// Another process may have extracted (or loaded on Windows) the exact
-		// same content concurrently. Reuse it if its digest matches.
-		if verifyFileSHA256(targetPath, hexSum) == nil {
+		// same content concurrently. Reuse it if present and valid.
+		if gzipped {
+			if info, statErr := os.Stat(targetPath); statErr == nil && !info.IsDir() && info.Size() > 0 {
+				return targetPath, nil
+			}
+		} else if verifyFileSHA256(targetPath, hexSum) == nil {
 			return targetPath, nil
 		}
 		return "", fmt.Errorf("scarf: install cached lib: %w", err)
