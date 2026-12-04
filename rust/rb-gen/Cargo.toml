@@ -1,0 +1,8 @@
+[package]
+name = "rb-gen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rb-schema = { path = "../rb-schema" }

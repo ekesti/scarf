@@ -1,0 +1,11 @@
+# Rust build outputs
+/rust/target/
+
+# Go build/test artifacts
+*.test
+*.out
+coverage.*
+
+# Local tooling
+/.direnv/
+/result*

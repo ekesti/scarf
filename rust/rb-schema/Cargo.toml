@@ -1,0 +1,9 @@
+[package]
+name = "rb-schema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+proc-macro2 = "1"
+syn = { version = "2", features = ["full"] }
