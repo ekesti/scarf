@@ -552,27 +552,53 @@ fn func_signature_parts(f: &FuncDef, receiver: Option<&ObjectDef>) -> (String, S
     }
 }
 
-fn emit_borrow_handles(out: &mut String, f: &FuncDef, closed_stmt: &str, nil_stmt: &str) {
+fn emit_borrow_handles(
+    out: &mut String,
+    f: &FuncDef,
+    closed_stmt: &str,
+    nil_stmt: &str,
+    defer_release: bool,
+) -> Vec<String> {
+    let mut releases = Vec::new();
     if f.has_self {
         ln!(out, "\tselfRaw, ok := o.h.Borrow()");
         ln!(out, "\tif !ok {{");
         ln!(out, "\t\t{closed_stmt}");
         ln!(out, "\t}}");
-        ln!(out, "\tdefer o.h.Release()");
+        if defer_release {
+            ln!(out, "\tdefer o.h.Release()");
+        } else {
+            releases.push("o.h.Release()".to_string());
+        }
     }
     for (i, p) in f.params.iter().enumerate() {
         if matches!(p.ty, TypeRef::ObjectRef(_)) {
             let pname = go_param_name(&p.name);
             ln!(out, "\tif {pname} == nil {{");
+            if !defer_release {
+                for rel in &releases {
+                    ln!(out, "\t\t{rel}");
+                }
+            }
             ln!(out, "\t\t{nil_stmt}");
             ln!(out, "\t}}");
             ln!(out, "\tobjRaw{i}, ok{i} := {pname}.h.Borrow()");
             ln!(out, "\tif !ok{i} {{");
+            if !defer_release {
+                for rel in &releases {
+                    ln!(out, "\t\t{rel}");
+                }
+            }
             ln!(out, "\t\t{closed_stmt}");
             ln!(out, "\t}}");
-            ln!(out, "\tdefer {pname}.h.Release()");
+            if defer_release {
+                ln!(out, "\tdefer {pname}.h.Release()");
+            } else {
+                releases.push(format!("{pname}.h.Release()"));
+            }
         }
     }
+    releases
 }
 
 fn emit_marshal_args(out: &mut String, f: &FuncDef) -> (usize, Vec<String>) {
@@ -692,7 +718,7 @@ fn emit_sync_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>) {
             "panic(\"nil object handle\")".to_string(),
         ),
     };
-    emit_borrow_handles(out, f, &closed_stmt, &nil_stmt);
+    let _ = emit_borrow_handles(out, f, &closed_stmt, &nil_stmt, true);
 
     ln!(out, "\tframe := scarf.AcquireFrame()");
     ln!(out, "\tdefer scarf.ReleaseFrame(frame)");
@@ -803,7 +829,7 @@ fn emit_async_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>) 
     ln!(out, "\t}}");
 
     let closed_stmt = format!("return {zero_ret}scarf.ErrClosedHandle");
-    emit_borrow_handles(out, f, &closed_stmt, &closed_stmt);
+    let releases = emit_borrow_handles(out, f, &closed_stmt, &closed_stmt, false);
 
     ln!(out, "\tframe := scarf.AcquireFrame()");
     let (mut arg_idx, keep_alives) = emit_marshal_args(out, f);
@@ -826,6 +852,9 @@ fn emit_async_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>) 
     );
     for v in &keep_alives {
         ln!(out, "\truntime.KeepAlive({v})");
+    }
+    for rel in releases.into_iter().rev() {
+        ln!(out, "\t{rel}");
     }
     ln!(out, "\tfutHandle := uint64(frame.Ret)");
     ln!(out, "\tstartErrBuf := frame.OutBuf");

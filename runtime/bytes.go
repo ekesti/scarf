@@ -3,6 +3,7 @@ package runtime
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -90,27 +91,24 @@ func (o *OwnedBytes) Close() {
 	o.state.release()
 }
 
+const handleClosedBit int64 = 1 << 62
+
 type handleState struct {
-	mu      sync.RWMutex
+	// Low 62 bits count active references (1 for the open handle + 1 per Borrow).
+	// handleClosedBit is set once Close/cleanup begins. The last releaser that
+	// transitions refs to handleClosedBit drops the Rust Arc and releases lib.
+	refs    atomic.Int64
 	lib     *Library
 	raw     uint64
 	symDrop uintptr
-	closed  bool
 }
 
-func (s *handleState) drop() {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	s.closed = true
+func (s *handleState) finalize() {
 	lib := s.lib
 	raw := s.raw
 	symDrop := s.symDrop
 	s.lib = nil
 	s.raw = 0
-	s.mu.Unlock()
 	if raw != 0 && symDrop != 0 {
 		call1(symDrop, uintptr(raw))
 	}
@@ -119,7 +117,23 @@ func (s *handleState) drop() {
 	}
 }
 
-// ObjectHandle wraps an opaque Rust Arc<T> handle with concurrency-safe
+func (s *handleState) drop() {
+	for {
+		cur := s.refs.Load()
+		if cur&handleClosedBit != 0 || cur == 0 {
+			return
+		}
+		next := (cur - 1) | handleClosedBit
+		if s.refs.CompareAndSwap(cur, next) {
+			if next == handleClosedBit {
+				s.finalize()
+			}
+			return
+		}
+	}
+}
+
+// ObjectHandle wraps an opaque Rust Arc<T> handle with lock-free atomic
 // borrow/close semantics and a GC cleanup safety net.
 type ObjectHandle struct {
 	state   *handleState
@@ -128,9 +142,12 @@ type ObjectHandle struct {
 
 func newObjectHandle(lib *Library, raw uint64, symDrop uintptr) *ObjectHandle {
 	if raw == 0 || symDrop == 0 || lib == nil || !lib.retain() {
-		return &ObjectHandle{state: &handleState{closed: true}}
+		st := &handleState{}
+		st.refs.Store(handleClosedBit)
+		return &ObjectHandle{state: st}
 	}
 	st := &handleState{lib: lib, raw: raw, symDrop: symDrop}
+	st.refs.Store(1)
 	h := &ObjectHandle{state: st}
 	h.cleanup = runtime.AddCleanup(h, func(s *handleState) {
 		s.drop()
@@ -138,22 +155,28 @@ func newObjectHandle(lib *Library, raw uint64, symDrop uintptr) *ObjectHandle {
 	return h
 }
 
-// Borrow acquires a shared read lock so concurrent calls can use the handle
-// while blocking Close until all in-flight calls return.
+// Borrow increments the active borrow count so Close defers dropping the Rust
+// handle until all in-flight FFI calls return. Safe for recursive borrows on
+// the same handle (e.g. a.MergeFrom(a)) alongside concurrent Close.
 func (h *ObjectHandle) Borrow() (uint64, bool) {
 	if h == nil || h.state == nil {
 		return 0, false
 	}
-	h.state.mu.RLock()
-	if h.state.closed || h.state.raw == 0 {
-		h.state.mu.RUnlock()
-		return 0, false
+	for {
+		cur := h.state.refs.Load()
+		if cur&handleClosedBit != 0 || cur == 0 {
+			return 0, false
+		}
+		if h.state.refs.CompareAndSwap(cur, cur+1) {
+			return h.state.raw, true
+		}
 	}
-	return h.state.raw, true
 }
 
 func (h *ObjectHandle) Release() {
-	h.state.mu.RUnlock()
+	if h.state.refs.Add(-1) == handleClosedBit {
+		h.state.finalize()
+	}
 }
 
 func (h *ObjectHandle) Close() {

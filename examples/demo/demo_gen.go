@@ -543,7 +543,6 @@ func (o *Counter) AddAsync(ctx context.Context, delta int64, delayMs uint64) (in
 	if !ok {
 		return 0, scarf.ErrClosedHandle
 	}
-	defer o.h.Release()
 	frame := scarf.AcquireFrame()
 	frame.Args[0] = uintptr(selfRaw)
 	frame.Args[1] = uintptr(delta)
@@ -551,6 +550,7 @@ func (o *Counter) AddAsync(ctx context.Context, delta int64, delayMs uint64) (in
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[4] = uintptr(unsafe.Pointer(&frame.OutBuf))
 	startStatus := scarf.Call(o.lib.symCounterAddAsync, frame.Args[:5])
+	o.h.Release()
 	futHandle := uint64(frame.Ret)
 	startErrBuf := frame.OutBuf
 	scarf.ReleaseFrame(frame)

@@ -244,6 +244,35 @@ func TestOpaqueObjectConcurrencyAndClose(t *testing.T) {
 
 	c2.Close()
 	c2.Close() // idempotent
+
+	// Recursive borrow on the same handle (c.MergeFrom(c)) must never deadlock.
+	c3 := lib.NewCounter(5)
+	if got := c3.MergeFrom(c3); got != 10 {
+		t.Fatalf("c3.MergeFrom(c3) = %d, want 10", got)
+	}
+	c3.Close()
+
+	// Closing a handle while an async method is awaiting must return immediately
+	// and let the in-flight Rust Future finish on its cloned Arc<Counter>.
+	c4 := lib.NewCounter(10)
+	doneCh := make(chan int64, 1)
+	go func() {
+		v, err := c4.AddAsync(context.Background(), 32, 30)
+		if err != nil {
+			t.Errorf("c4.AddAsync: %v", err)
+			return
+		}
+		doneCh <- v
+	}()
+	time.Sleep(5 * time.Millisecond)
+	closeStart := time.Now()
+	c4.Close()
+	if elapsed := time.Since(closeStart); elapsed > 15*time.Millisecond {
+		t.Fatalf("c4.Close() blocked during async await: %v", elapsed)
+	}
+	if got := <-doneCh; got != 42 {
+		t.Fatalf("c4.AddAsync = %d, want 42", got)
+	}
 }
 
 func TestSingleSlotCallbacksBorrowedOwnedAndLargeDrain(t *testing.T) {
