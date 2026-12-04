@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/ebitengine/purego"
+	"github.com/ekesti/c0/rt"
 )
 
 // LoadOptions configures how a Rust cdylib is located, verified, and loaded.
@@ -25,6 +25,55 @@ type LoadOptions struct {
 	ExpectedSHA256 string
 	Embedded       []byte
 	CacheDir       string
+}
+
+// Option configures a LoadOptions value passed to Open or Init.
+type Option func(*LoadOptions)
+
+// WithPath loads the shared library from an explicit file path.
+func WithPath(path string) Option {
+	return func(o *LoadOptions) { o.Path = path }
+}
+
+// WithName overrides the platform library stem name (e.g. "mylib" -> libmylib.so).
+func WithName(name string) Option {
+	return func(o *LoadOptions) { o.Name = name }
+}
+
+// WithEnvVar sets the environment variable consulted for an override path.
+func WithEnvVar(envVar string) Option {
+	return func(o *LoadOptions) { o.EnvVar = envVar }
+}
+
+// WithSearchDirs appends directories searched for the shared library.
+func WithSearchDirs(dirs ...string) Option {
+	return func(o *LoadOptions) { o.SearchDirs = append(o.SearchDirs, dirs...) }
+}
+
+// WithSHA256 requires the resolved library file to match the given hex SHA-256 digest.
+func WithSHA256(hexDigest string) Option {
+	return func(o *LoadOptions) { o.ExpectedSHA256 = hexDigest }
+}
+
+// WithEmbedded provides embedded shared library bytes (e.g. from //go:embed)
+// extracted on demand to a SHA-256-keyed cache directory.
+func WithEmbedded(data []byte) Option {
+	return func(o *LoadOptions) { o.Embedded = data }
+}
+
+// WithCacheDir sets the directory used when extracting embedded library bytes.
+func WithCacheDir(dir string) Option {
+	return func(o *LoadOptions) { o.CacheDir = dir }
+}
+
+// ApplyOptions applies opts onto base and returns the resulting LoadOptions.
+func ApplyOptions(base LoadOptions, opts ...Option) LoadOptions {
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&base)
+		}
+	}
+	return base
 }
 
 type Library struct {
@@ -108,7 +157,7 @@ func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHa
 	}
 
 	var info ABIInfo
-	_, _, _ = purego.SyscallN(symInfo, uintptr(unsafe.Pointer(&info)))
+	rt.GP1(symInfo, Ptr(unsafe.Pointer(&info)))
 	runtime.KeepAlive(&info)
 
 	if info.ProtocolVersion != wantProtocol {
@@ -124,12 +173,12 @@ func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHa
 		)
 	}
 
-	call1(symSetTramp, GlobalTrampolineAddr())
+	rt.GP1(symSetTramp, GlobalTrampolineAddr())
 
 	layouts := make([]PodLayout, 0, info.PodCount)
 	for i := range info.PodCount {
 		var raw rawPodLayout
-		ok, _, _ := purego.SyscallN(symPod, uintptr(i), uintptr(unsafe.Pointer(&raw)))
+		ok := rt.GP2(symPod, uintptr(i), Ptr(unsafe.Pointer(&raw)))
 		runtime.KeepAlive(&raw)
 		if ok == 0 {
 			break
@@ -224,7 +273,7 @@ func (l *Library) FreeBuf(buf Buf) {
 	if !l.retain() {
 		return
 	}
-	call3(l.symFree, buf.Ptr, buf.Len, buf.Cap)
+	rt.GP3(l.symFree, buf.Ptr, buf.Len, buf.Cap)
 	_ = l.release()
 }
 
@@ -263,16 +312,18 @@ func (l *Library) AwaitFuture(ctx context.Context, futHandle uint64) (uintptr, B
 	defer unregisterWakeChan(wakeCBID)
 	defer func() {
 		if futHandle != 0 {
-			call1(l.symFutureDrop, uintptr(futHandle))
+			rt.ReenterGP1(l.symFutureDrop, uintptr(futHandle))
 		}
 	}()
 
 	for {
 		frame := AcquireFrame()
-		frame.Args[0] = uintptr(futHandle)
-		frame.Args[1] = uintptr(wakeCBID)
-		frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
-		status := Call(l.symFuturePoll, frame.Args[:3])
+		status := rt.ReenterGP3(
+			l.symFuturePoll,
+			uintptr(futHandle),
+			uintptr(wakeCBID),
+			uintptr(unsafe.Pointer(&frame.OutBuf)),
+		)
 		outBuf := frame.OutBuf
 		ReleaseFrame(frame)
 		if status != StatusPending {

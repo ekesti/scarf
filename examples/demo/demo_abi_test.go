@@ -15,11 +15,11 @@ func TestGeneratedABIContract(t *testing.T) {
 	if path == "" {
 		t.Skip("set SCARF_TEST_LIB to run generated ABI contract test")
 	}
-	lib, err := Open(path)
+	lib, err := Open(scarf.WithPath(path))
 	if err != nil {
 		t.Fatalf("Open(%q): %v", path, err)
 	}
-	defer lib.Close()
+	defer func() { _ = lib.Close() }()
 
 	info := lib.ABIInfo()
 	if info.ProtocolVersion != ExpectedProtocolVersion {

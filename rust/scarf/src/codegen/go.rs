@@ -79,6 +79,8 @@ pub fn generate_bindings(
         (uses_math, "math"),
         (uses_keepalive, "runtime"),
         (uses_structs, "structs"),
+        (true, "sync"),
+        (true, "sync/atomic"),
         (uses_unsafe, "unsafe"),
     ] {
         if used {
@@ -88,8 +90,10 @@ pub fn generate_bindings(
     ln!(out, "\n\tscarf {runtime_import:?}");
     ln!(out, ")\n");
 
+    let env_var = default_env_var(lib_name);
     ln!(out, "const (");
     ln!(out, "\tDefaultLibName          = {lib_name:?}");
+    ln!(out, "\tDefaultEnvVar           = {env_var:?}");
     ln!(out, "\tDefaultModuleName       = {:?}", schema.module_name);
     ln!(
         out,
@@ -127,11 +131,12 @@ pub fn generate_bindings(
 
     emit_library_struct(&mut out, schema);
 
+    let may_reenter = !schema.callbacks.is_empty();
     for obj in &schema.objects {
-        emit_object(&mut out, obj);
+        emit_object(&mut out, obj, may_reenter);
     }
     for f in &schema.functions {
-        emit_func(&mut out, f, None);
+        emit_func(&mut out, f, None, may_reenter);
     }
 
     out
@@ -168,11 +173,11 @@ pub fn generate_abi_test(
         "\t\tt.Skip(\"set SCARF_TEST_LIB to run generated ABI contract test\")"
     );
     ln!(out, "\t}}");
-    ln!(out, "\tlib, err := Open(path)");
+    ln!(out, "\tlib, err := Open(scarf.WithPath(path))");
     ln!(out, "\tif err != nil {{");
     ln!(out, "\t\tt.Fatalf(\"Open(%q): %v\", path, err)");
     ln!(out, "\t}}");
-    ln!(out, "\tdefer lib.Close()\n");
+    ln!(out, "\tdefer func() {{ _ = lib.Close() }}()\n");
 
     ln!(out, "\tinfo := lib.ABIInfo()");
     ln!(
@@ -488,23 +493,90 @@ fn emit_library_struct(out: &mut String, schema: &Schema) {
     }
     ln!(out, "}}\n");
 
-    ln!(out, "func Open(path string) (*Library, error) {{");
+    ln!(out, "var (");
+    ln!(out, "\tdefaultMu   sync.Mutex");
+    ln!(out, "\tdefaultOpts []scarf.Option");
+    ln!(out, "\tdefaultLib  atomic.Pointer[Library]");
+    ln!(out, ")\n");
+
     ln!(
         out,
-        "\treturn OpenWithOptions(scarf.LoadOptions{{Path: path, Name: DefaultLibName}})"
+        "// SetDefaultOptions appends load options (such as scarf.WithEmbedded from"
     );
+    ln!(
+        out,
+        "// platform-specific init() files) used by Init and package-level functions."
+    );
+    ln!(out, "func SetDefaultOptions(opts ...scarf.Option) {{");
+    ln!(out, "\tdefaultMu.Lock()");
+    ln!(out, "\tdefaultOpts = append(defaultOpts, opts...)");
+    ln!(out, "\tdefaultMu.Unlock()");
     ln!(out, "}}\n");
 
     ln!(
         out,
-        "func OpenWithOptions(opts scarf.LoadOptions) (*Library, error) {{"
+        "// Init initializes the package-level default library with the given options."
     );
-    ln!(out, "\tif opts.Name == \"\" {{");
-    ln!(out, "\t\topts.Name = DefaultLibName");
+    ln!(
+        out,
+        "// Calling Init is optional; package-level functions load the library lazily"
+    );
+    ln!(
+        out,
+        "// on first call using DefaultLibName, DefaultEnvVar, and SetDefaultOptions."
+    );
+    ln!(out, "func Init(opts ...scarf.Option) error {{");
+    ln!(out, "\t_, err := loadDefault(opts...)");
+    ln!(out, "\treturn err");
+    ln!(out, "}}\n");
+
+    ln!(
+        out,
+        "func loadDefault(opts ...scarf.Option) (*Library, error) {{"
+    );
+    ln!(out, "\tif len(opts) == 0 {{");
+    ln!(out, "\t\tif lib := defaultLib.Load(); lib != nil {{");
+    ln!(out, "\t\t\treturn lib, nil");
+    ln!(out, "\t\t}}");
+    ln!(out, "\t}}");
+    ln!(out, "\tdefaultMu.Lock()");
+    ln!(out, "\tdefer defaultMu.Unlock()");
+    ln!(out, "\tif lib := defaultLib.Load(); lib != nil {{");
+    ln!(out, "\t\treturn lib, nil");
     ln!(out, "\t}}");
     ln!(
         out,
-        "\tbase, err := scarf.Open(opts, DefaultModuleName, ExpectedProtocolVersion, ExpectedSchemaHash)"
+        "\tmerged := make([]scarf.Option, 0, len(defaultOpts)+len(opts))"
+    );
+    ln!(out, "\tmerged = append(merged, defaultOpts...)");
+    ln!(out, "\tmerged = append(merged, opts...)");
+    ln!(out, "\tlib, err := Open(merged...)");
+    ln!(out, "\tif err != nil {{");
+    ln!(out, "\t\treturn nil, err");
+    ln!(out, "\t}}");
+    ln!(out, "\tdefaultLib.Store(lib)");
+    ln!(out, "\treturn lib, nil");
+    ln!(out, "}}\n");
+
+    ln!(out, "func defaultLibrary() *Library {{");
+    ln!(out, "\tif lib := defaultLib.Load(); lib != nil {{");
+    ln!(out, "\t\treturn lib");
+    ln!(out, "\t}}");
+    ln!(out, "\tlib, err := loadDefault()");
+    ln!(out, "\tif err != nil {{");
+    ln!(out, "\t\tpanic(err)");
+    ln!(out, "\t}}");
+    ln!(out, "\treturn lib");
+    ln!(out, "}}\n");
+
+    ln!(out, "func Open(opts ...scarf.Option) (*Library, error) {{");
+    ln!(out, "\tcfg := scarf.ApplyOptions(scarf.LoadOptions{{");
+    ln!(out, "\t\tName:   DefaultLibName,");
+    ln!(out, "\t\tEnvVar: DefaultEnvVar,");
+    ln!(out, "\t}}, opts...)");
+    ln!(
+        out,
+        "\tbase, err := scarf.Open(cfg, DefaultModuleName, ExpectedProtocolVersion, ExpectedSchemaHash)"
     );
     ln!(out, "\tif err != nil {{");
     ln!(out, "\t\treturn nil, err");
@@ -549,7 +621,7 @@ fn emit_library_struct(out: &mut String, schema: &Schema) {
     );
 }
 
-fn emit_object(out: &mut String, obj: &ObjectDef) {
+fn emit_object(out: &mut String, obj: &ObjectDef, may_reenter: bool) {
     let go_name = to_pascal(&obj.name);
     ln!(out, "type {go_name} struct {{");
     ln!(out, "\tlib *Library");
@@ -569,16 +641,84 @@ fn emit_object(out: &mut String, obj: &ObjectDef) {
     ln!(out, "func (o *{go_name}) Close() {{ o.h.Close() }}\n");
 
     for m in &obj.methods {
-        emit_func(out, m, m.has_self.then_some(obj));
+        emit_func(out, m, m.has_self.then_some(obj), may_reenter);
     }
 }
 
-fn emit_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>) {
+fn emit_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>, may_reenter: bool) {
     if f.is_async {
         emit_async_func(out, f, receiver);
     } else {
-        emit_sync_func(out, f, receiver);
+        emit_sync_func(out, f, receiver, may_reenter);
     }
+    if receiver.is_none() {
+        emit_pkg_func(out, f);
+    }
+}
+
+fn emit_pkg_func(out: &mut String, f: &FuncDef) {
+    let (_, _, method_name) = func_signature_parts(f, None);
+    let mut param_decls = Vec::new();
+    let mut call_args = Vec::new();
+    if f.is_async {
+        param_decls.push("ctx context.Context".to_string());
+        call_args.push("ctx".to_string());
+    }
+    for p in &f.params {
+        let pname = go_param_name(&p.name);
+        param_decls.push(format!("{pname} {}", go_type(&p.ty)));
+        call_args.push(pname);
+    }
+
+    let returns_err = f.is_async || matches!(&f.ret, TypeRef::Result(..));
+    let ret_decl = if f.is_async {
+        let ok_ty = match &f.ret {
+            TypeRef::Result(ok, _) => ok.as_ref(),
+            other => other,
+        };
+        match ok_ty {
+            TypeRef::Unit => "error".to_string(),
+            other => format!("({}, error)", go_type(other)),
+        }
+    } else {
+        go_return_decl(&f.ret)
+    };
+
+    if ret_decl.is_empty() {
+        ln!(out, "func {method_name}({}) {{", param_decls.join(", "));
+    } else {
+        ln!(
+            out,
+            "func {method_name}({}) {ret_decl} {{",
+            param_decls.join(", ")
+        );
+    }
+
+    if returns_err {
+        let ok_ty = match &f.ret {
+            TypeRef::Result(ok, _) => ok.as_ref(),
+            other => other,
+        };
+        let zero_ret = result_zero_prefix(ok_ty);
+        ln!(out, "\tlib, err := loadDefault()");
+        ln!(out, "\tif err != nil {{");
+        ln!(out, "\t\treturn {zero_ret}err");
+        ln!(out, "\t}}");
+        ln!(out, "\treturn lib.{method_name}({})", call_args.join(", "));
+    } else if matches!(&f.ret, TypeRef::Unit) {
+        ln!(
+            out,
+            "\tdefaultLibrary().{method_name}({})",
+            call_args.join(", ")
+        );
+    } else {
+        ln!(
+            out,
+            "\treturn defaultLibrary().{method_name}({})",
+            call_args.join(", ")
+        );
+    }
+    ln!(out, "}}\n");
 }
 
 fn func_signature_parts(f: &FuncDef, receiver: Option<&ObjectDef>) -> (String, String, String) {
@@ -745,7 +885,7 @@ fn emit_marshal_args(out: &mut String, f: &FuncDef) -> (usize, Vec<String>) {
     (arg_idx, keep_alives)
 }
 
-fn emit_sync_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>) {
+fn emit_sync_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>, may_reenter: bool) {
     let (recv_decl, lib_expr, method_name) = func_signature_parts(f, receiver);
     let param_decls: Vec<String> = f
         .params
@@ -792,9 +932,10 @@ fn emit_sync_func(out: &mut String, f: &FuncDef, receiver: Option<&ObjectDef>) {
     );
     arg_idx += 1;
 
+    let call_fn = if may_reenter { "CallReenter" } else { "Call" };
     ln!(
         out,
-        "\tstatus := scarf.Call({lib_expr}.{sym_field}, frame.Args[:{arg_idx}])"
+        "\tstatus := scarf.{call_fn}({lib_expr}.{sym_field}, frame.Args[:{arg_idx}])"
     );
     for v in &keep_alives {
         ln!(out, "\truntime.KeepAlive({v})");
@@ -1237,6 +1378,20 @@ fn go_zero_expr(ty: &TypeRef) -> String {
         TypeRef::Pod(n) | TypeRef::Record(n) => format!("{}{{}}", to_pascal(n)),
         _ => "nil".to_string(),
     }
+}
+
+fn default_env_var(lib_name: &str) -> String {
+    let upper: String = lib_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("SCARF_{upper}_LIB")
 }
 
 fn sym_field_name(f: &FuncDef) -> String {

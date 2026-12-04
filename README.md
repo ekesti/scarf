@@ -1,18 +1,16 @@
-# scarf
+### scarf
+
+[![CI](https://github.com/ekesti/scarf/actions/workflows/ci.yml/badge.svg)](https://github.com/ekesti/scarf/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/scarf.svg)](https://crates.io/crates/scarf)
+[![Go Reference](https://pkg.go.dev/badge/github.com/ekesti/scarf.svg)](https://pkg.go.dev/github.com/ekesti/scarf)
 
 Strongly typed Rust-to-Go FFI bindings without `cgo`.
 
-`scarf` generates idiomatic Go packages from annotated Rust modules and calls compiled Rust shared libraries (`cdylib`) at runtime via [`purego`](https://github.com/ebitengine/purego). Go binaries stay `CGO_ENABLED=0`, cross-compile without a C toolchain, and catch Rust panics and ABI mismatches safely across the boundary.
+`scarf` parses Rust modules annotated with `#[scarf::bridge]` and generates idiomatic Go packages that call compiled Rust `cdylib` libraries at runtime via [`c0`](https://github.com/ekesti/c0) and [`purego`](https://github.com/ebitengine/purego) across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`). Go binaries stay `CGO_ENABLED=0`, verify protocol versions and schema hashes on load, and catch Rust panics across the boundary.
 
-- **No `cgo`, no C headers.** Annotate a Rust module with `#[scarf::bridge]`, generate the Go package, and import it directly.
-- **Rich Rust types in Go.** Supports `#[repr(C)]` POD structs and slices, records, tagged enums, `Option`, `Vec`, `Result<T, E>` (compatible with `errors.As`), thread-safe opaque objects, Go callbacks, and `context.Context`-aware async functions.
-- **Zero-copy buffers.** Borrow Go slices (`&[u8]`, `&mut [u8]`, `&[Pod]`, `&mut [Pod]`) directly in Rust, or return Rust-allocated bytes without copying via `OwnedBytes`.
+#### Usage
 
-## Quick Start
-
-### 1. Define a bridge module in Rust
-
-Compile your crate as `crate-type = ["cdylib"]` and add `scarf`:
+Add `scarf` to a `cdylib` Rust crate and annotate a module with `#[scarf::bridge]`:
 
 ```sh
 cargo add scarf
@@ -73,9 +71,7 @@ pub mod math {
 }
 ```
 
-### 2. Build the shared library and generate Go bindings
-
-Generate bindings using the `scarf` CLI:
+Build the shared library and generate Go bindings with the CLI (or via `scarf::codegen::generate` in `build.rs` with `features = ["codegen"]`):
 
 ```sh
 cargo install scarf --features cli
@@ -83,36 +79,16 @@ cargo build --release -p mylib
 scarf --input src/lib.rs --out ../go/math --pkg math --lib mylib
 ```
 
-Or generate directly from `build.rs` with `scarf = { version = "...", features = ["codegen"] }` under `[build-dependencies]`:
-
-```rust
-let mut opts = scarf::codegen::GenerateOptions::new("src/lib.rs", "../go/math", "math");
-opts.lib_name = "mylib".into();
-scarf::codegen::generate(&opts)?;
-```
-
-Code generation outputs `<pkg>_gen.go` along with `<pkg>_abi_test.go`, which verifies the loaded library's schema hash and every `#[scarf(pod)]` struct's size, alignment, and field offsets against Rust at test time.
-
-### 3. Call it from pure Go (`CGO_ENABLED=0`)
-
-```sh
-go get github.com/ekesti/scarf
-```
+Call the generated package from pure Go (`go get github.com/ekesti/scarf`):
 
 ```go
-lib, err := math.Open("./target/release/libmylib.so")
-if err != nil {
-	log.Fatal(err)
-}
-defer lib.Close()
+sum := math.DotSum([]math.Vec2{{X: 3, Y: 4}, {X: 1, Y: 2}})
 
-sum := lib.DotSum([]math.Vec2{{X: 3, Y: 4}, {X: 1, Y: 2}})
-
-counter := lib.NewCounter(10)
+counter := math.NewCounter(10)
 defer counter.Close()
 total := counter.Add(5)
 
-_, err = lib.Divide(10, 0)
+_, err := math.Divide(10, 0)
 var divZero math.MathErrorDivisionByZero
 if errors.As(err, &divZero) {
 	// Typed Rust error matched in Go
@@ -120,49 +96,37 @@ if errors.As(err, &divZero) {
 
 ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 defer cancel()
-buf, err := lib.Generate(ctx, 4096)
+buf, err := math.Generate(ctx, 4096)
 if err == nil {
 	defer buf.Close()
 	_ = buf.Bytes() // Zero-copy view into Rust memory
 }
 ```
 
-See [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](examples/demo/demo_test.go) for a complete runnable example covering records, callbacks, in-place buffers, cancellation, and panic handling.
+See [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](examples/demo/demo_test.go) for a complete runnable example.
 
-## Supported Types
+#### Attributes & Types
 
 | Rust | Go | Notes |
 | --- | --- | --- |
-| `bool`, `i8..i64`, `u8..u64`, `isize`, `usize`, `f32`, `f64` | Matching Go primitives | Passed directly by value |
+| `bool`, `i8..i64`, `u8..u64`, `isize`, `usize`, `f32`, `f64` | Matching primitives | Passed directly by value |
 | `&str`, `&[u8]`, `&mut [u8]` | `string`, `[]byte` | Zero-copy borrow for the duration of the call |
 | `#[scarf(pod)] struct`, `&[Pod]`, `&mut [Pod]` | `struct` (`structs.HostLayout`), `[]Pod` | Verified size, alignment, and field offsets |
 | `scarf::OwnedBytes` | `*runtime.OwnedBytes` | Zero-copy Rust-owned buffer; release with `Close()` |
 | `String`, `Vec<T>`, `Option<T>` | `string`, `[]T`, `*T` | Value-copied across the boundary |
 | `#[scarf(record)] struct` | `struct` | Arbitrary nested value types |
-| `#[scarf(export)] enum` | Sealed interface + variant structs | Supports unit, tuple, and struct variants; implements `error` when used in `Result` |
-| `#[scarf(object)] struct` | `*Object` with `Close()` | Backed by `Arc<T>`; safe for concurrent Go calls |
-| `#[scarf(callback)] trait` | Go `interface` | Borrowed (`&dyn Trait`) or owned (`Box<dyn Trait>`) across Rust threads |
-| `Result<T, E>` | `(T, error)` | Rust panics also return `*runtime.PanicError` instead of aborting the process |
-| `#[scarf(export)] async fn` | `(ctx context.Context, ...) (T, error)` | Bridges any Rust `Future` via `Waker`; canceling `ctx` drops the `Future` (enable the `tokio` feature for Tokio reactor-backed futures) |
+| `#[scarf(export)] enum` | Sealed interface + variant structs | Unit, tuple, and struct variants; implements `error` in `Result` |
+| `#[scarf(object)] struct` | `*Object` with `Close()` | Backed by `Arc<T>`; safe for concurrent calls |
+| `#[scarf(callback)] trait` | `interface` | Borrowed (`&dyn`) or owned (`Box<dyn>`); supports `Result<T, E>` returns |
+| `Result<T, E>` | `(T, error)` | Rust panics return `*runtime.PanicError` |
+| `#[scarf(export)] async fn` | `(ctx context.Context, ...) (T, error)` | Bridges any Rust `Future` via `Waker`; canceling `ctx` drops the `Future` (optional `tokio` feature enters a Tokio reactor) |
 
-## Loading Shared Libraries
+#### Library Loading
 
-`OpenWithOptions` resolves the shared library in the following order:
+Package-level functions load the default `*Library` lazily on first call. Use `SetDefaultOptions(runtime.WithEmbedded(data))` in per-platform `init()` files to bundle a `cdylib` with `//go:embed`, `Init(opts...)` to handle load errors explicitly at startup, or `Open(opts...)` to manage separate instances.
 
-1. `LoadOptions.Path` (explicit file path)
-2. Environment variable named by `LoadOptions.EnvVar`
-3. Directories listed in `LoadOptions.SearchDirs`
-4. Next to the Go executable (and `../Frameworks` inside macOS `.app` bundles)
-5. `LoadOptions.Embedded` bytes extracted to a SHA-256-keyed cache directory
+Resolution order: `runtime.WithPath` -> environment variable (`DefaultEnvVar`, e.g. `SCARF_MYLIB_LIB`, or `runtime.WithEnvVar`) -> `runtime.WithSearchDirs` -> executable directory (and macOS `../Frameworks`) -> `runtime.WithEmbedded` extracted to a SHA-256-keyed cache. Pass `runtime.WithSHA256` to verify the file digest before loading.
 
-When `LoadOptions.ExpectedSHA256` is set, the file digest is verified before loading. On every open, `scarf` checks the library's protocol version and schema hash and fails fast if the Go bindings and compiled `cdylib` do not match.
-
-## Platforms & Requirements
-
-- **Targets:** 64-bit Linux, macOS, and Windows (`amd64` and `arm64`).
-- **Go:** 1.24+ (uses `structs.HostLayout` and `runtime.AddCleanup`).
-- **Rust:** Edition 2024.
-
-## License
+### License
 
 [MIT](LICENSE). Made by [Ray](https://github.com/so1ve) & [Ekesti Labs](https://github.com/ekesti) with ♥️

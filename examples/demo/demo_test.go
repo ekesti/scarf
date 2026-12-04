@@ -28,7 +28,7 @@ func demoLibPath(t testing.TB) string {
 
 func openDemo(t testing.TB) *Library {
 	t.Helper()
-	lib, err := Open(demoLibPath(t))
+	lib, err := Open(scarf.WithPath(demoLibPath(t)))
 	if err != nil {
 		t.Fatalf("Open demo: %v", err)
 	}
@@ -538,14 +538,13 @@ func TestLoadFromEmbeddedCacheAndSHA256(t *testing.T) {
 	sum := sha256.Sum256(raw)
 	hexSum := hex.EncodeToString(sum[:])
 
-	lib, err := OpenWithOptions(scarf.LoadOptions{
-		Name:           DefaultLibName,
-		Embedded:       raw,
-		CacheDir:       t.TempDir(),
-		ExpectedSHA256: hexSum,
-	})
+	lib, err := Open(
+		scarf.WithEmbedded(raw),
+		scarf.WithCacheDir(t.TempDir()),
+		scarf.WithSHA256(hexSum),
+	)
 	if err != nil {
-		t.Fatalf("OpenWithOptions(Embedded+SHA256): %v", err)
+		t.Fatalf("Open(Embedded+SHA256): %v", err)
 	}
 	defer func() { _ = lib.Close() }()
 	if got := lib.AddF64(2, 3); got != 5 {
@@ -553,17 +552,38 @@ func TestLoadFromEmbeddedCacheAndSHA256(t *testing.T) {
 	}
 
 	// Wrong SHA256 must fail before dlopen.
-	_, err = OpenWithOptions(scarf.LoadOptions{
-		Path:           demoLibPath(t),
-		ExpectedSHA256: "0000000000000000000000000000000000000000000000000000000000000000",
-	})
+	_, err = Open(
+		scarf.WithPath(demoLibPath(t)),
+		scarf.WithSHA256("0000000000000000000000000000000000000000000000000000000000000000"),
+	)
 	if err == nil {
 		t.Fatal("expected SHA256 mismatch error")
 	}
 }
 
+func TestPackageLevelDefaultAPI(t *testing.T) {
+	SetDefaultOptions(scarf.WithPath(demoLibPath(t)))
+
+	if got := AddF64(19.5, 22.5); got != 42 {
+		t.Fatalf("AddF64 = %v, want 42", got)
+	}
+	c := NewCounter(10)
+	defer c.Close()
+	if got := c.Add(5); got != 15 {
+		t.Fatalf("Counter.Add = %d, want 15", got)
+	}
+	v, err := SafeDiv(9, 2)
+	if err != nil || v != 4.5 {
+		t.Fatalf("SafeDiv = (%v, %v), want (4.5, nil)", v, err)
+	}
+	sum, err := ComputeAsync(context.Background(), 5, 0)
+	if err != nil || sum != 15 {
+		t.Fatalf("ComputeAsync = (%d, %v), want (15, nil)", sum, err)
+	}
+}
+
 func TestLibraryCloseDefersUnloadUntilHandlesReleased(t *testing.T) {
-	lib, err := Open(demoLibPath(t))
+	lib, err := Open(scarf.WithPath(demoLibPath(t)))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

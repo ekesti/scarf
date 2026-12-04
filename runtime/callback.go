@@ -7,9 +7,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
-
-	"github.com/ebitengine/purego"
 )
+
+//go:generate go run github.com/ekesti/c0/cmd/c0
+
+//c0:callback conv=c target=dispatchTrampoline
+type scarfTrampolineCB func(cbID, methodID, reqPtr, reqLen, outPtr, outCap, outMetaPtr uintptr) uintptr //nolint:unused // read by c0 codegen
 
 const (
 	cbStatusOK      uintptr = 0
@@ -37,9 +40,6 @@ type drainEntry struct {
 type CallbackHandler func(methodID uintptr, req []byte, resp *WireWriter) error
 
 var (
-	trampolineOnce sync.Once
-	trampolineAddr uintptr
-
 	cbIDGen    atomic.Uint64
 	drainIDGen atomic.Uintptr
 	cbHandlers sync.Map // uint64 -> CallbackHandler
@@ -47,13 +47,10 @@ var (
 	drainBufs  sync.Map // uintptr -> drainEntry
 )
 
-// GlobalTrampolineAddr returns the single process-wide purego.NewCallback address
+// GlobalTrampolineAddr returns the single process-wide C callback address
 // shared across all scarf libraries, callbacks, and Rust Future wakers.
 func GlobalTrampolineAddr() uintptr {
-	trampolineOnce.Do(func() {
-		trampolineAddr = purego.NewCallback(dispatchTrampoline)
-	})
-	return trampolineAddr
+	return scarfTrampolineCBAddr()
 }
 
 func RegisterCallback(handler CallbackHandler) uint64 {

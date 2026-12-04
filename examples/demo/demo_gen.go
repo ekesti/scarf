@@ -9,6 +9,8 @@ import (
 	"math"
 	"runtime"
 	"structs"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	scarf "github.com/ekesti/scarf/runtime"
@@ -16,6 +18,7 @@ import (
 
 const (
 	DefaultLibName          = "demo"
+	DefaultEnvVar           = "SCARF_DEMO_LIB"
 	DefaultModuleName       = "demo"
 	ExpectedProtocolVersion = uint32(1)
 	ExpectedSchemaHash      = uint64(0x3797bceeda3b0b32)
@@ -380,15 +383,67 @@ type Library struct {
 	symCounterAddAsync           uintptr
 }
 
-func Open(path string) (*Library, error) {
-	return OpenWithOptions(scarf.LoadOptions{Path: path, Name: DefaultLibName})
+var (
+	defaultMu   sync.Mutex
+	defaultOpts []scarf.Option
+	defaultLib  atomic.Pointer[Library]
+)
+
+// SetDefaultOptions appends load options (such as scarf.WithEmbedded from
+// platform-specific init() files) used by Init and package-level functions.
+func SetDefaultOptions(opts ...scarf.Option) {
+	defaultMu.Lock()
+	defaultOpts = append(defaultOpts, opts...)
+	defaultMu.Unlock()
 }
 
-func OpenWithOptions(opts scarf.LoadOptions) (*Library, error) {
-	if opts.Name == "" {
-		opts.Name = DefaultLibName
+// Init initializes the package-level default library with the given options.
+// Calling Init is optional; package-level functions load the library lazily
+// on first call using DefaultLibName, DefaultEnvVar, and SetDefaultOptions.
+func Init(opts ...scarf.Option) error {
+	_, err := loadDefault(opts...)
+	return err
+}
+
+func loadDefault(opts ...scarf.Option) (*Library, error) {
+	if len(opts) == 0 {
+		if lib := defaultLib.Load(); lib != nil {
+			return lib, nil
+		}
 	}
-	base, err := scarf.Open(opts, DefaultModuleName, ExpectedProtocolVersion, ExpectedSchemaHash)
+	defaultMu.Lock()
+	defer defaultMu.Unlock()
+	if lib := defaultLib.Load(); lib != nil {
+		return lib, nil
+	}
+	merged := make([]scarf.Option, 0, len(defaultOpts)+len(opts))
+	merged = append(merged, defaultOpts...)
+	merged = append(merged, opts...)
+	lib, err := Open(merged...)
+	if err != nil {
+		return nil, err
+	}
+	defaultLib.Store(lib)
+	return lib, nil
+}
+
+func defaultLibrary() *Library {
+	if lib := defaultLib.Load(); lib != nil {
+		return lib
+	}
+	lib, err := loadDefault()
+	if err != nil {
+		panic(err)
+	}
+	return lib
+}
+
+func Open(opts ...scarf.Option) (*Library, error) {
+	cfg := scarf.ApplyOptions(scarf.LoadOptions{
+		Name:   DefaultLibName,
+		EnvVar: DefaultEnvVar,
+	}, opts...)
+	base, err := scarf.Open(cfg, DefaultModuleName, ExpectedProtocolVersion, ExpectedSchemaHash)
 	if err != nil {
 		return nil, err
 	}
@@ -529,11 +584,15 @@ func (l *Library) NewCounter(initial int64) *Counter {
 	frame.Args[0] = uintptr(initial)
 	frame.Args[1] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symCounterNew, frame.Args[:3])
+	status := scarf.CallReenter(l.symCounterNew, frame.Args[:3])
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
 	}
 	return newCounter(l, uint64(frame.Ret))
+}
+
+func NewCounter(initial int64) *Counter {
+	return defaultLibrary().NewCounter(initial)
 }
 
 func (o *Counter) Add(delta int64) int64 {
@@ -548,7 +607,7 @@ func (o *Counter) Add(delta int64) int64 {
 	frame.Args[1] = uintptr(delta)
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(o.lib.symCounterAdd, frame.Args[:4])
+	status := scarf.CallReenter(o.lib.symCounterAdd, frame.Args[:4])
 	if status == scarf.StatusPanic {
 		panic(o.lib.base.TakePanic(frame.OutBuf))
 	}
@@ -566,7 +625,7 @@ func (o *Counter) Get() int64 {
 	frame.Args[0] = uintptr(selfRaw)
 	frame.Args[1] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(o.lib.symCounterGet, frame.Args[:3])
+	status := scarf.CallReenter(o.lib.symCounterGet, frame.Args[:3])
 	if status == scarf.StatusPanic {
 		panic(o.lib.base.TakePanic(frame.OutBuf))
 	}
@@ -593,7 +652,7 @@ func (o *Counter) MergeFrom(other *Counter) int64 {
 	frame.Args[1] = uintptr(objRaw0)
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(o.lib.symCounterMergeFrom, frame.Args[:4])
+	status := scarf.CallReenter(o.lib.symCounterMergeFrom, frame.Args[:4])
 	if status == scarf.StatusPanic {
 		panic(o.lib.base.TakePanic(frame.OutBuf))
 	}
@@ -652,11 +711,15 @@ func (l *Library) AddF64(a float64, b float64) float64 {
 	frame.Args[1] = uintptr(math.Float64bits(b))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnAddF64, frame.Args[:4])
+	status := scarf.CallReenter(l.symFnAddF64, frame.Args[:4])
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
 	}
 	return math.Float64frombits(uint64(frame.Ret))
+}
+
+func AddF64(a float64, b float64) float64 {
+	return defaultLibrary().AddF64(a, b)
 }
 
 func (l *Library) SumPod(points []Vec2) float64 {
@@ -666,12 +729,16 @@ func (l *Library) SumPod(points []Vec2) float64 {
 	frame.Args[1] = uintptr(len(points))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnSumPod, frame.Args[:4])
+	status := scarf.CallReenter(l.symFnSumPod, frame.Args[:4])
 	runtime.KeepAlive(points)
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
 	}
 	return math.Float64frombits(uint64(frame.Ret))
+}
+
+func SumPod(points []Vec2) float64 {
+	return defaultLibrary().SumPod(points)
 }
 
 func (l *Library) ScalePodInPlace(points []Vec2, factor float32) {
@@ -681,11 +748,15 @@ func (l *Library) ScalePodInPlace(points []Vec2, factor float32) {
 	frame.Args[1] = uintptr(len(points))
 	frame.Args[2] = uintptr(math.Float32bits(factor))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnScalePodInPlace, frame.Args[:4])
+	status := scarf.CallReenter(l.symFnScalePodInPlace, frame.Args[:4])
 	runtime.KeepAlive(points)
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
 	}
+}
+
+func ScalePodInPlace(points []Vec2, factor float32) {
+	defaultLibrary().ScalePodInPlace(points, factor)
 }
 
 func (l *Library) XorInto(src []byte, key uint8, dst []byte) (uint, error) {
@@ -697,7 +768,7 @@ func (l *Library) XorInto(src []byte, key uint8, dst []byte) (uint, error) {
 	frame.Args[3] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(dst)))
 	frame.Args[4] = uintptr(len(dst))
 	frame.Args[5] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnXorInto, frame.Args[:6])
+	status := scarf.CallReenter(l.symFnXorInto, frame.Args[:6])
 	runtime.KeepAlive(src)
 	runtime.KeepAlive(dst)
 	switch status {
@@ -727,6 +798,14 @@ func (l *Library) XorInto(src []byte, key uint8, dst []byte) (uint, error) {
 	}
 }
 
+func XorInto(src []byte, key uint8, dst []byte) (uint, error) {
+	lib, err := loadDefault()
+	if err != nil {
+		return 0, err
+	}
+	return lib.XorInto(src, key, dst)
+}
+
 func (l *Library) FillPatternInto(count uint, dst []byte) uint {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
@@ -735,7 +814,7 @@ func (l *Library) FillPatternInto(count uint, dst []byte) uint {
 	frame.Args[2] = uintptr(len(dst))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[4] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnFillPatternInto, frame.Args[:5])
+	status := scarf.CallReenter(l.symFnFillPatternInto, frame.Args[:5])
 	runtime.KeepAlive(dst)
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
@@ -743,16 +822,24 @@ func (l *Library) FillPatternInto(count uint, dst []byte) uint {
 	return uint(frame.Ret)
 }
 
+func FillPatternInto(count uint, dst []byte) uint {
+	return defaultLibrary().FillPatternInto(count, dst)
+}
+
 func (l *Library) MakeOwnedGradient(lenArg uint) *scarf.OwnedBytes {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
 	frame.Args[0] = uintptr(lenArg)
 	frame.Args[1] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnMakeOwnedGradient, frame.Args[:2])
+	status := scarf.CallReenter(l.symFnMakeOwnedGradient, frame.Args[:2])
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
 	}
 	return l.base.TakeOwnedBytes(frame.OutBuf)
+}
+
+func MakeOwnedGradient(lenArg uint) *scarf.OwnedBytes {
+	return defaultLibrary().MakeOwnedGradient(lenArg)
 }
 
 func (l *Library) EchoProfile(profile Profile) Profile {
@@ -764,7 +851,7 @@ func (l *Library) EchoProfile(profile Profile) Profile {
 	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(wireBytes)))
 	frame.Args[1] = uintptr(len(wireBytes))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnEchoProfile, frame.Args[:3])
+	status := scarf.CallReenter(l.symFnEchoProfile, frame.Args[:3])
 	runtime.KeepAlive(wireBytes)
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
@@ -780,6 +867,10 @@ func (l *Library) EchoProfile(profile Profile) Profile {
 	return out
 }
 
+func EchoProfile(profile Profile) Profile {
+	return defaultLibrary().EchoProfile(profile)
+}
+
 func (l *Library) ShapeArea(shape Shape) float64 {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
@@ -790,12 +881,16 @@ func (l *Library) ShapeArea(shape Shape) float64 {
 	frame.Args[1] = uintptr(len(wireBytes))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnShapeArea, frame.Args[:4])
+	status := scarf.CallReenter(l.symFnShapeArea, frame.Args[:4])
 	runtime.KeepAlive(wireBytes)
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
 	}
 	return math.Float64frombits(uint64(frame.Ret))
+}
+
+func ShapeArea(shape Shape) float64 {
+	return defaultLibrary().ShapeArea(shape)
 }
 
 func (l *Library) MakeShape(kind uint32, a float64, b float64) Shape {
@@ -805,7 +900,7 @@ func (l *Library) MakeShape(kind uint32, a float64, b float64) Shape {
 	frame.Args[1] = uintptr(math.Float64bits(a))
 	frame.Args[2] = uintptr(math.Float64bits(b))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnMakeShape, frame.Args[:4])
+	status := scarf.CallReenter(l.symFnMakeShape, frame.Args[:4])
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
 	}
@@ -820,13 +915,17 @@ func (l *Library) MakeShape(kind uint32, a float64, b float64) Shape {
 	return out
 }
 
+func MakeShape(kind uint32, a float64, b float64) Shape {
+	return defaultLibrary().MakeShape(kind, a, b)
+}
+
 func (l *Library) SafeDiv(a float64, b float64) (float64, error) {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
 	frame.Args[0] = uintptr(math.Float64bits(a))
 	frame.Args[1] = uintptr(math.Float64bits(b))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnSafeDiv, frame.Args[:3])
+	status := scarf.CallReenter(l.symFnSafeDiv, frame.Args[:3])
 	switch status {
 	case scarf.StatusOK:
 		defer l.base.FreeBuf(frame.OutBuf)
@@ -854,13 +953,21 @@ func (l *Library) SafeDiv(a float64, b float64) (float64, error) {
 	}
 }
 
+func SafeDiv(a float64, b float64) (float64, error) {
+	lib, err := loadDefault()
+	if err != nil {
+		return 0, err
+	}
+	return lib.SafeDiv(a, b)
+}
+
 func (l *Library) Greet(name string) string {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
 	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.StringData(name)))
 	frame.Args[1] = uintptr(len(name))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnGreet, frame.Args[:3])
+	status := scarf.CallReenter(l.symFnGreet, frame.Args[:3])
 	runtime.KeepAlive(name)
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
@@ -876,13 +983,17 @@ func (l *Library) Greet(name string) string {
 	return out
 }
 
+func Greet(name string) string {
+	return defaultLibrary().Greet(name)
+}
+
 func (l *Library) TriggerPanic(msg string) (int32, error) {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
 	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.StringData(msg)))
 	frame.Args[1] = uintptr(len(msg))
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnTriggerPanic, frame.Args[:3])
+	status := scarf.CallReenter(l.symFnTriggerPanic, frame.Args[:3])
 	runtime.KeepAlive(msg)
 	switch status {
 	case scarf.StatusOK:
@@ -911,6 +1022,14 @@ func (l *Library) TriggerPanic(msg string) (int32, error) {
 	}
 }
 
+func TriggerPanic(msg string) (int32, error) {
+	lib, err := loadDefault()
+	if err != nil {
+		return 0, err
+	}
+	return lib.TriggerPanic(msg)
+}
+
 func (l *Library) RunWithBorrowedCallback(steps uint32, listener ProgressListener) uint32 {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
@@ -920,11 +1039,15 @@ func (l *Library) RunWithBorrowedCallback(steps uint32, listener ProgressListene
 	defer scarf.UnregisterCallback(cbID1)
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnRunWithBorrowedCallback, frame.Args[:4])
+	status := scarf.CallReenter(l.symFnRunWithBorrowedCallback, frame.Args[:4])
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
 	}
 	return uint32(frame.Ret)
+}
+
+func RunWithBorrowedCallback(steps uint32, listener ProgressListener) uint32 {
+	return defaultLibrary().RunWithBorrowedCallback(steps, listener)
 }
 
 func (l *Library) TransformViaCallback(data []byte, listener ProgressListener) []uint8 {
@@ -936,7 +1059,7 @@ func (l *Library) TransformViaCallback(data []byte, listener ProgressListener) [
 	frame.Args[2] = uintptr(cbID1)
 	defer scarf.UnregisterCallback(cbID1)
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnTransformViaCallback, frame.Args[:4])
+	status := scarf.CallReenter(l.symFnTransformViaCallback, frame.Args[:4])
 	runtime.KeepAlive(data)
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
@@ -952,6 +1075,10 @@ func (l *Library) TransformViaCallback(data []byte, listener ProgressListener) [
 	return out
 }
 
+func TransformViaCallback(data []byte, listener ProgressListener) []uint8 {
+	return defaultLibrary().TransformViaCallback(data, listener)
+}
+
 func (l *Library) ResolveKey(key string, resolver KeyResolver) (string, error) {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
@@ -961,7 +1088,7 @@ func (l *Library) ResolveKey(key string, resolver KeyResolver) (string, error) {
 	frame.Args[2] = uintptr(cbID1)
 	defer scarf.UnregisterCallback(cbID1)
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnResolveKey, frame.Args[:4])
+	status := scarf.CallReenter(l.symFnResolveKey, frame.Args[:4])
 	runtime.KeepAlive(key)
 	switch status {
 	case scarf.StatusOK:
@@ -990,6 +1117,14 @@ func (l *Library) ResolveKey(key string, resolver KeyResolver) (string, error) {
 	}
 }
 
+func ResolveKey(key string, resolver KeyResolver) (string, error) {
+	lib, err := loadDefault()
+	if err != nil {
+		return "", err
+	}
+	return lib.ResolveKey(key, resolver)
+}
+
 func (l *Library) ValidateKey(key string, resolver KeyResolver) error {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
@@ -999,7 +1134,7 @@ func (l *Library) ValidateKey(key string, resolver KeyResolver) error {
 	frame.Args[2] = uintptr(cbID1)
 	defer scarf.UnregisterCallback(cbID1)
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnValidateKey, frame.Args[:4])
+	status := scarf.CallReenter(l.symFnValidateKey, frame.Args[:4])
 	runtime.KeepAlive(key)
 	switch status {
 	case scarf.StatusOK:
@@ -1020,6 +1155,14 @@ func (l *Library) ValidateKey(key string, resolver KeyResolver) error {
 	}
 }
 
+func ValidateKey(key string, resolver KeyResolver) error {
+	lib, err := loadDefault()
+	if err != nil {
+		return err
+	}
+	return lib.ValidateKey(key, resolver)
+}
+
 func (l *Library) RunOnWorkerThread(steps uint32, listener ProgressListener) uint32 {
 	frame := scarf.AcquireFrame()
 	defer scarf.ReleaseFrame(frame)
@@ -1028,11 +1171,15 @@ func (l *Library) RunOnWorkerThread(steps uint32, listener ProgressListener) uin
 	frame.Args[1] = uintptr(cbID1)
 	frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnRunOnWorkerThread, frame.Args[:4])
+	status := scarf.CallReenter(l.symFnRunOnWorkerThread, frame.Args[:4])
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
 	}
 	return uint32(frame.Ret)
+}
+
+func RunOnWorkerThread(steps uint32, listener ProgressListener) uint32 {
+	return defaultLibrary().RunOnWorkerThread(steps, listener)
 }
 
 func (l *Library) ActiveAsyncFutures() uint64 {
@@ -1040,11 +1187,15 @@ func (l *Library) ActiveAsyncFutures() uint64 {
 	defer scarf.ReleaseFrame(frame)
 	frame.Args[0] = uintptr(unsafe.Pointer(&frame.Ret))
 	frame.Args[1] = uintptr(unsafe.Pointer(&frame.OutBuf))
-	status := scarf.Call(l.symFnActiveAsyncFutures, frame.Args[:2])
+	status := scarf.CallReenter(l.symFnActiveAsyncFutures, frame.Args[:2])
 	if status == scarf.StatusPanic {
 		panic(l.base.TakePanic(frame.OutBuf))
 	}
 	return uint64(frame.Ret)
+}
+
+func ActiveAsyncFutures() uint64 {
+	return defaultLibrary().ActiveAsyncFutures()
 }
 
 func (l *Library) ComputeAsync(ctx context.Context, steps uint32, delayMs uint64) (uint64, error) {
@@ -1094,6 +1245,14 @@ func (l *Library) ComputeAsync(ctx context.Context, steps uint32, delayMs uint64
 	}
 }
 
+func ComputeAsync(ctx context.Context, steps uint32, delayMs uint64) (uint64, error) {
+	lib, err := loadDefault()
+	if err != nil {
+		return 0, err
+	}
+	return lib.ComputeAsync(ctx, steps, delayMs)
+}
+
 func (l *Library) ComputeAsyncOwnedBytes(ctx context.Context, lenArg uint, delayMs uint64) (*scarf.OwnedBytes, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1131,6 +1290,14 @@ func (l *Library) ComputeAsyncOwnedBytes(ctx context.Context, lenArg uint, delay
 		defer l.base.FreeBuf(outBuf)
 		return nil, scarf.UnexpectedStatusError(status)
 	}
+}
+
+func ComputeAsyncOwnedBytes(ctx context.Context, lenArg uint, delayMs uint64) (*scarf.OwnedBytes, error) {
+	lib, err := loadDefault()
+	if err != nil {
+		return nil, err
+	}
+	return lib.ComputeAsyncOwnedBytes(ctx, lenArg, delayMs)
 }
 
 func (l *Library) AsyncWithListener(ctx context.Context, steps uint32, delayMs uint64, listener ProgressListener) (uint32, error) {
@@ -1182,6 +1349,14 @@ func (l *Library) AsyncWithListener(ctx context.Context, steps uint32, delayMs u
 	}
 }
 
+func AsyncWithListener(ctx context.Context, steps uint32, delayMs uint64, listener ProgressListener) (uint32, error) {
+	lib, err := loadDefault()
+	if err != nil {
+		return 0, err
+	}
+	return lib.AsyncWithListener(ctx, steps, delayMs, listener)
+}
+
 func (l *Library) AsyncPanic(ctx context.Context, msg string) (uint32, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -1231,4 +1406,12 @@ func (l *Library) AsyncPanic(ctx context.Context, msg string) (uint32, error) {
 		defer l.base.FreeBuf(outBuf)
 		return 0, scarf.UnexpectedStatusError(status)
 	}
+}
+
+func AsyncPanic(ctx context.Context, msg string) (uint32, error) {
+	lib, err := loadDefault()
+	if err != nil {
+		return 0, err
+	}
+	return lib.AsyncPanic(ctx, msg)
 }
