@@ -123,9 +123,19 @@ See [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](
 
 #### Library Loading
 
-Package-level functions load the default `*Library` lazily on first call. Use `SetDefaultOptions(runtime.WithEmbedded(data))` in per-platform `init()` files to bundle a `cdylib` with `//go:embed`, `Init(opts...)` to handle load errors explicitly at startup, or `Open(opts...)` to manage separate instances.
+Package-level functions load the default `*Library` lazily on first call. Call `Init(opts...)` at startup to handle load errors explicitly, or `Open(opts...)` to manage separate instances.
 
 Resolution order: `runtime.WithPath` -> environment variable (`DefaultEnvVar`, e.g. `SCARF_MYLIB_LIB`, or `runtime.WithEnvVar`) -> `runtime.WithSearchDirs` -> executable directory (and macOS `../Frameworks`) -> `runtime.WithEmbedded` extracted to a SHA-256-keyed cache. Pass `runtime.WithSHA256` to verify the file digest before loading.
+
+#### Embedding & Packaging
+
+Pass `--embed-dir <rel_dir>` (or `GenerateOptions.embed_dir`) to emit 6 build-tagged `<pkg>_embed_<os>_<arch>.go` files that embed `<rel_dir>/<os>_<arch>/<lib>` and register it via `SetDefaultOptions`:
+
+```sh
+scarf --input src/lib.rs --out ../go/math --pkg math --lib mylib --embed-dir libs
+```
+
+To keep `main` free of compiled binaries while giving Go consumers zero-setup `go get`, build the 6 `cdylib` targets into `libs/<os>_<arch>/` during CI release, run `scarf ... --embed-dir libs`, and tag that detached release commit (`vX.Y.Z`) without merging binaries back into `main`.
 
 ### License
 

@@ -17,6 +17,11 @@ pub struct GenerateOptions {
     /// Optional bridge module name when `input` contains multiple
     /// `#[scarf::bridge]` modules.
     pub module: Option<String>,
+    /// Optional relative directory under `out_dir` containing per-platform
+    /// shared libraries (`<embed_dir>/<os>_<arch>/<lib>`). When set, writes
+    /// 6 build-tagged `<pkg>_embed_<os>_<arch>.go` files that register embedded
+    /// bytes via `SetDefaultOptions(scarf.WithEmbedded(...))`.
+    pub embed_dir: Option<String>,
     pub runtime_import: String,
     pub gofmt: bool,
 }
@@ -35,6 +40,7 @@ impl GenerateOptions {
             pkg,
             lib_name,
             module: None,
+            embed_dir: None,
             runtime_import: DEFAULT_RUNTIME_IMPORT.to_string(),
             gofmt: true,
         }
@@ -42,12 +48,18 @@ impl GenerateOptions {
 }
 
 /// Parses a Rust source file containing `#[scarf::bridge]` and writes
-/// `<pkg>_gen.go` and `<pkg>_abi_test.go` into `opts.out_dir`.
+/// `<pkg>_gen.go`, `<pkg>_abi_test.go`, and (when `embed_dir` is set)
+/// per-platform `<pkg>_embed_<os>_<arch>.go` files into `opts.out_dir`.
 pub fn generate(opts: &GenerateOptions) -> Result<(), String> {
     let src = fs::read_to_string(&opts.input)
         .map_err(|e| format!("read {}: {e}", opts.input.display()))?;
     let schema = scarf_schema::parse::parse_source_file_module(&src, opts.module.as_deref())
         .map_err(|e| format!("parse schema {}: {e}", opts.input.display()))?;
+    let embed_dir = opts
+        .embed_dir
+        .as_deref()
+        .map(go::normalize_embed_dir)
+        .transpose()?;
 
     fs::create_dir_all(&opts.out_dir)
         .map_err(|e| format!("create {}: {e}", opts.out_dir.display()))?;
@@ -65,12 +77,30 @@ pub fn generate(opts: &GenerateOptions) -> Result<(), String> {
     fs::write(&test_path, abi_test_code)
         .map_err(|e| format!("write {}: {e}", test_path.display()))?;
 
+    let mut written = vec![gen_path, test_path];
+
+    if let Some(dir) = embed_dir {
+        for (os, arch) in go::EMBED_TARGETS {
+            let embed_code = go::generate_embed_file(
+                &schema.module_name,
+                &opts.pkg,
+                &opts.lib_name,
+                &opts.runtime_import,
+                &dir,
+                os,
+                arch,
+            );
+            let embed_path = opts
+                .out_dir
+                .join(format!("{}_embed_{os}_{arch}.go", opts.pkg));
+            fs::write(&embed_path, embed_code)
+                .map_err(|e| format!("write {}: {e}", embed_path.display()))?;
+            written.push(embed_path);
+        }
+    }
+
     if opts.gofmt {
-        let status = Command::new("gofmt")
-            .arg("-w")
-            .arg(&gen_path)
-            .arg(&test_path)
-            .status();
+        let status = Command::new("gofmt").arg("-w").args(&written).status();
         match status {
             Ok(s) if s.success() => {}
             Ok(s) => return Err(format!("gofmt exited with status {s}")),
@@ -79,4 +109,61 @@ pub fn generate(opts: &GenerateOptions) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::go::{EMBED_TARGETS, generate_embed_file, normalize_embed_dir};
+
+    #[test]
+    fn normalize_embed_dir_validates_paths() {
+        assert_eq!(normalize_embed_dir("libs/").unwrap(), "libs");
+        assert_eq!(
+            normalize_embed_dir("assets/native").unwrap(),
+            "assets/native"
+        );
+        assert!(normalize_embed_dir("").is_err());
+        assert!(normalize_embed_dir("/abs/libs").is_err());
+        assert!(normalize_embed_dir("../libs").is_err());
+        assert!(normalize_embed_dir("libs\\sub").is_err());
+    }
+
+    #[test]
+    fn embed_file_generation_matches_platform_names() {
+        assert_eq!(EMBED_TARGETS.len(), 6);
+        let linux = generate_embed_file(
+            "math",
+            "math",
+            "mylib",
+            "github.com/ekesti/scarf/runtime",
+            "libs",
+            "linux",
+            "amd64",
+        );
+        assert!(linux.contains("//go:build linux && amd64"));
+        assert!(linux.contains("//go:embed libs/linux_amd64/libmylib.so"));
+        assert!(linux.contains("SetDefaultOptions(scarf.WithEmbedded(embeddedLib))"));
+
+        let mac = generate_embed_file(
+            "math",
+            "math",
+            "mylib",
+            "github.com/ekesti/scarf/runtime",
+            "libs",
+            "darwin",
+            "arm64",
+        );
+        assert!(mac.contains("//go:embed libs/darwin_arm64/libmylib.dylib"));
+
+        let win = generate_embed_file(
+            "math",
+            "math",
+            "mylib",
+            "github.com/ekesti/scarf/runtime",
+            "libs",
+            "windows",
+            "amd64",
+        );
+        assert!(win.contains("//go:embed libs/windows_amd64/mylib.dll"));
+    }
 }
