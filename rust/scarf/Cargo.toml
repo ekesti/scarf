@@ -3,6 +3,7 @@ name = "scarf"
 version.workspace = true
 edition.workspace = true
 description = "Strongly typed Rust-to-Go FFI bindings without cgo"
+readme = "../../README.md"
 repository.workspace = true
 license.workspace = true
 

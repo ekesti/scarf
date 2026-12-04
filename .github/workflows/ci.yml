@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    name: Rust
+    uses: so1ve/workflows/.github/workflows/rust-ci.yml@v2
+    with:
+      toolchain: nightly
+      clippy-command: |
+        cargo clippy --workspace --all-targets --all-features -- -D warnings
+        cargo check -p scarf --no-default-features
+      test-command: |
+        cargo test --workspace
+        cargo test --workspace --all-features
+
+  go:
+    name: Go
+    uses: so1ve/workflows/.github/workflows/go-ci.yml@v2
+    with:
+      cache: false
+      cgo-enabled: "0"
+      gofumpt-version: v0.12.0
+      test-command: go test -count=1 ./runtime
+
+  bridge:
+    name: Bridge (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            sep: /
+            lib: target/release/libdemo.so
+          - os: macos-latest
+            sep: /
+            lib: target/release/libdemo.dylib
+          - os: windows-latest
+            sep: \
+            lib: target\release\demo.dll
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: so1ve/workflows/setup-rust@v2
+        with:
+          toolchain: nightly
+
+      - uses: so1ve/workflows/setup-go@v2
+        with:
+          checkout: "false"
+          cache: false
+          go-version-file: go.mod
+
+      - name: Verify generated bindings
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          go install mvdan.cc/gofumpt@v0.12.0
+          cargo run --release -p scarf --features cli -- \
+            --input rust/examples/demo/src/lib.rs \
+            --out examples/demo \
+            --pkg demo \
+            --lib demo
+          gofumpt -w examples/demo
+          git diff --exit-code -- examples/demo/demo_gen.go examples/demo/demo_abi_test.go
+
+      - name: Build demo cdylib
+        run: cargo build --release -p demo
+
+      - name: Run Go FFI integration tests
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          SCARF_TEST_LIB: ${{ github.workspace }}${{ matrix.sep }}${{ matrix.lib }}
+        run: go test -v -count=1 ./...

@@ -547,7 +547,7 @@ func TestLoadFromEmbeddedCacheAndSHA256(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenWithOptions(Embedded+SHA256): %v", err)
 	}
-	defer lib.Close()
+	defer func() { _ = lib.Close() }()
 	if got := lib.AddF64(2, 3); got != 5 {
 		t.Fatalf("AddF64 = %v, want 5", got)
 	}

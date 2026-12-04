@@ -9,7 +9,7 @@ import (
 
 var (
 	neverEscape bool
-	escapeSink  unsafe.Pointer
+	escapeSink  unsafe.Pointer //nolint:unused // forces escape analysis in Ptr
 )
 
 // Ptr converts a Go pointer to uintptr while telling Go's escape analysis that

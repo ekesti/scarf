@@ -1,0 +1,19 @@
+[workspace]
+changelog_update = true
+git_release_enable = false
+
+[[package]]
+name = "scarf"
+version_group = "scarf"
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+
+[[package]]
+name = "scarf-macros"
+version_group = "scarf"
+git_tag_enable = false
+
+[[package]]
+name = "scarf-schema"
+version_group = "scarf"
+git_tag_enable = false

@@ -13,7 +13,7 @@ gen-check:
 fmt:
     cargo fmt --all
     gofumpt -w runtime examples
-    tombi format --offline Cargo.toml rust/*/Cargo.toml rust/examples/*/Cargo.toml rust-toolchain.toml rustfmt.toml clippy.toml
+    tombi format --offline Cargo.toml rust/*/Cargo.toml rust/examples/*/Cargo.toml release-plz.toml rust-toolchain.toml rustfmt.toml clippy.toml
     treefmt --no-cache devenv.nix
 
 # Run Rust and Go linters and cross-compilation checks
@@ -22,6 +22,7 @@ lint:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo check -p scarf --no-default-features
     CGO_ENABLED=0 go vet ./...
+    CGO_ENABLED=0 golangci-lint run ./...
     CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
     CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
 
