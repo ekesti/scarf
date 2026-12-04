@@ -230,6 +230,22 @@ fn gen_callback_proxy(cb: &CallbackDef) -> TokenStream2 {
             let ret_ty = rust_type_tokens(&m.ret);
             let decode_fn = match &m.ret {
                 TypeRef::Unit => quote!(|_| Ok(())),
+                TypeRef::Result(ok_ty, err_ty) => {
+                    let ok_dec = if matches!(ok_ty.as_ref(), TypeRef::Unit) {
+                        quote!(Ok(()))
+                    } else {
+                        let ok_t = rust_type_tokens(ok_ty);
+                        quote!(<#ok_t as ::scarf::__private::wire::WireDecode>::wire_decode(r))
+                    };
+                    let err_t = rust_type_tokens(err_ty);
+                    quote! {
+                        |r| match r.read_u8()? {
+                            0 => Ok(Ok(#ok_dec?)),
+                            1 => Ok(Err(<#err_t as ::scarf::__private::wire::WireDecode>::wire_decode(r)?)),
+                            tag => Err(::scarf::__private::wire::WireError::InvalidOptionTag(tag)),
+                        }
+                    }
+                }
                 _ => quote!(<#ret_ty as ::scarf::__private::wire::WireDecode>::wire_decode),
             };
 
@@ -834,6 +850,11 @@ fn rust_type_tokens(ty: &TypeRef) -> TokenStream2 {
         TypeRef::Pod(n) | TypeRef::Record(n) | TypeRef::Enum(n) | TypeRef::Object(n) => {
             let id = format_ident!("{n}");
             quote!(super::#id)
+        }
+        TypeRef::Result(ok, err) => {
+            let ok_t = rust_type_tokens(ok);
+            let err_t = rust_type_tokens(err);
+            quote!(Result<#ok_t, #err_t>)
         }
         _ => unreachable!("unexpected wire type"),
     }

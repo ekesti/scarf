@@ -32,6 +32,14 @@ pub fn generate_bindings(
     ln!(out, "package {pkg}\n");
 
     let uses_context = schema.all_functions().any(|f| f.is_async);
+    let uses_errors = schema.callbacks.iter().any(|cb| {
+        cb.methods.iter().any(|m| {
+            matches!(
+                &m.ret,
+                TypeRef::Result(_, err) if !matches!(err.as_ref(), TypeRef::String)
+            )
+        })
+    });
     let uses_fmt = !schema.enums.is_empty()
         || !schema.callbacks.is_empty()
         || schema.all_functions().any(|f| {
@@ -66,6 +74,7 @@ pub fn generate_bindings(
     ln!(out, "import (");
     for (used, imp) in [
         (uses_context, "context"),
+        (uses_errors, "errors"),
         (uses_fmt, "fmt"),
         (uses_math, "math"),
         (uses_keepalive, "runtime"),
@@ -229,7 +238,7 @@ fn emit_callback_interface(out: &mut String, cb: &CallbackDef) {
             .iter()
             .map(|p| format!("{} {}", go_param_name(&p.name), go_type(&p.ty)))
             .collect();
-        let ret = go_type(&m.ret);
+        let ret = go_return_decl(&m.ret);
         if ret.is_empty() {
             ln!(out, "\t{mname}({})", params.join(", "));
         } else {
@@ -261,11 +270,54 @@ fn emit_callback_interface(out: &mut String, cb: &CallbackDef) {
             emit_wire_decode(out, &p.ty, &vname, "\t\t\t", DecodeFail::Return(""));
             arg_names.push(vname);
         }
-        if matches!(m.ret, TypeRef::Unit) {
-            ln!(out, "\t\t\timpl.{mname}({})", arg_names.join(", "));
-        } else {
-            ln!(out, "\t\t\tres := impl.{mname}({})", arg_names.join(", "));
-            emit_wire_encode(out, &m.ret, "res", "\t\t\t");
+        match &m.ret {
+            TypeRef::Unit => {
+                ln!(out, "\t\t\timpl.{mname}({})", arg_names.join(", "));
+            }
+            TypeRef::Result(ok_ty, err_ty) => {
+                let is_unit_ok = matches!(ok_ty.as_ref(), TypeRef::Unit);
+                if is_unit_ok {
+                    ln!(out, "\t\t\tcbErr := impl.{mname}({})", arg_names.join(", "));
+                } else {
+                    ln!(
+                        out,
+                        "\t\t\tres, cbErr := impl.{mname}({})",
+                        arg_names.join(", ")
+                    );
+                }
+                ln!(out, "\t\t\tif cbErr != nil {{");
+                match err_ty.as_ref() {
+                    TypeRef::String => {
+                        ln!(out, "\t\t\t\tw.WriteU8(1)");
+                        ln!(out, "\t\t\t\tw.WriteString(cbErr.Error())");
+                    }
+                    TypeRef::Pod(n) | TypeRef::Record(n) | TypeRef::Enum(n) => {
+                        let gn = to_pascal(n);
+                        ln!(out, "\t\t\t\tvar typedErr {gn}");
+                        ln!(out, "\t\t\t\tif !errors.As(cbErr, &typedErr) {{");
+                        ln!(out, "\t\t\t\t\treturn cbErr");
+                        ln!(out, "\t\t\t\t}}");
+                        ln!(out, "\t\t\t\tw.WriteU8(1)");
+                        ln!(out, "\t\t\t\ttypedErr.wireEncode(w)");
+                    }
+                    other => {
+                        panic!(
+                            "unexpected callback Result error type: {}",
+                            other.canonical_name()
+                        )
+                    }
+                }
+                ln!(out, "\t\t\t\treturn nil");
+                ln!(out, "\t\t\t}}");
+                ln!(out, "\t\t\tw.WriteU8(0)");
+                if !is_unit_ok {
+                    emit_wire_encode(out, ok_ty, "res", "\t\t\t");
+                }
+            }
+            other => {
+                ln!(out, "\t\t\tres := impl.{mname}({})", arg_names.join(", "));
+                emit_wire_encode(out, other, "res", "\t\t\t");
+            }
         }
         ln!(out, "\t\t\treturn nil");
     }
@@ -1225,8 +1277,14 @@ fn go_param_name(s: &str) -> String {
 
 fn collect_error_type_names(schema: &Schema) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
-    for f in schema.all_functions() {
-        if let TypeRef::Result(_, err) = &f.ret {
+    let rets = schema.all_functions().map(|f| &f.ret).chain(
+        schema
+            .callbacks
+            .iter()
+            .flat_map(|c| c.methods.iter().map(|m| &m.ret)),
+    );
+    for ret in rets {
+        if let TypeRef::Result(_, err) = ret {
             match err.as_ref() {
                 TypeRef::Pod(n) | TypeRef::Record(n) | TypeRef::Enum(n) => {
                     set.insert(n.clone());

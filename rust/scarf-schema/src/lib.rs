@@ -545,6 +545,20 @@ fn validate_callback_return_type(
 ) -> Result<(), SchemaError> {
     match ty {
         TypeRef::Unit => Ok(()),
+        TypeRef::Result(ok, err) => {
+            if !matches!(ok.as_ref(), TypeRef::Unit) {
+                validate_value_type(ok, schema, ctx)?;
+            }
+            match err.as_ref() {
+                TypeRef::String | TypeRef::Pod(_) | TypeRef::Record(_) | TypeRef::Enum(_) => {
+                    validate_value_type(err, schema, ctx)
+                }
+                other => Err(SchemaError::new(format!(
+                    "callback Result error type in {ctx} must be String or a bridged pod/record/enum, found {}",
+                    other.canonical_name()
+                ))),
+            }
+        }
         other => validate_value_type(other, schema, ctx),
     }
 }

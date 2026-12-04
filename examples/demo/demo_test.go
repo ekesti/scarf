@@ -312,6 +312,60 @@ func TestSingleSlotCallbacksBorrowedOwnedAndLargeDrain(t *testing.T) {
 	}
 }
 
+type mapResolver struct {
+	vals map[string]string
+}
+
+func (r mapResolver) Resolve(key string) (string, error) {
+	if key == "zero" {
+		return "", MathErrorDivisionByZero{}
+	}
+	if key == "neg" {
+		return "", MathErrorNegativeInput{Value: -9}
+	}
+	v, ok := r.vals[key]
+	if !ok {
+		return "", errors.New("unexpected untyped error")
+	}
+	return v, nil
+}
+
+func (r mapResolver) Validate(key string) error {
+	if key == "" {
+		return errors.New("empty key")
+	}
+	return nil
+}
+
+func TestCallbackResultReturns(t *testing.T) {
+	lib := openDemo(t)
+	r := mapResolver{vals: map[string]string{"ok": "value-1"}}
+
+	got, err := lib.ResolveKey("ok", r)
+	if err != nil || got != "value-1" {
+		t.Fatalf("ResolveKey(ok) = (%q, %v)", got, err)
+	}
+
+	_, err = lib.ResolveKey("zero", r)
+	var divZero MathErrorDivisionByZero
+	if !errors.As(err, &divZero) {
+		t.Fatalf("expected MathErrorDivisionByZero, got %T (%v)", err, err)
+	}
+
+	_, err = lib.ResolveKey("neg", r)
+	var neg MathErrorNegativeInput
+	if !errors.As(err, &neg) || neg.Value != -9 {
+		t.Fatalf("expected MathErrorNegativeInput{-9}, got %T (%v)", err, err)
+	}
+
+	if err := lib.ValidateKey("non-empty", r); err != nil {
+		t.Fatalf("ValidateKey(non-empty): %v", err)
+	}
+	if err := lib.ValidateKey("", r); err == nil || err.Error() != "empty key" {
+		t.Fatalf("ValidateKey(\"\") = %v, want \"empty key\"", err)
+	}
+}
+
 func TestAsyncCompletionCancellationOwnedBytesAndPanic(t *testing.T) {
 	lib := openDemo(t)
 	before := scarf.ActiveCallbackCount()

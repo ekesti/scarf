@@ -4,6 +4,7 @@ package demo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -16,7 +17,7 @@ import (
 const (
 	DefaultLibName          = "demo"
 	ExpectedProtocolVersion = uint32(1)
-	ExpectedSchemaHash      = uint64(0x6c75692da7a7b18a)
+	ExpectedSchemaHash      = uint64(0x1036a1a7a675083b)
 )
 
 type Vec2 struct {
@@ -293,6 +294,59 @@ func registerProgressListener(impl ProgressListener) uint64 {
 	})
 }
 
+type KeyResolver interface {
+	Resolve(key string) (string, error)
+	Validate(key string) error
+}
+
+func registerKeyResolver(impl KeyResolver) uint64 {
+	if impl == nil {
+		panic("scarf: nil KeyResolver callback")
+	}
+	return scarf.RegisterCallback(func(methodID uintptr, req []byte, w *scarf.WireWriter) error {
+		r := scarf.NewWireReader(req)
+		switch methodID {
+		case 0:
+			var err error
+			var arg0 string
+			arg0, err = r.ReadString()
+			if err != nil {
+				return err
+			}
+			res, cbErr := impl.Resolve(arg0)
+			if cbErr != nil {
+				var typedErr MathError
+				if !errors.As(cbErr, &typedErr) {
+					return cbErr
+				}
+				w.WriteU8(1)
+				typedErr.wireEncode(w)
+				return nil
+			}
+			w.WriteU8(0)
+			w.WriteString(res)
+			return nil
+		case 1:
+			var err error
+			var arg0 string
+			arg0, err = r.ReadString()
+			if err != nil {
+				return err
+			}
+			cbErr := impl.Validate(arg0)
+			if cbErr != nil {
+				w.WriteU8(1)
+				w.WriteString(cbErr.Error())
+				return nil
+			}
+			w.WriteU8(0)
+			return nil
+		default:
+			return fmt.Errorf("scarf: unknown KeyResolver method %d", methodID)
+		}
+	})
+}
+
 type Library struct {
 	base                         *scarf.Library
 	symDropCounter               uintptr
@@ -310,6 +364,8 @@ type Library struct {
 	symFnTriggerPanic            uintptr
 	symFnRunWithBorrowedCallback uintptr
 	symFnTransformViaCallback    uintptr
+	symFnResolveKey              uintptr
+	symFnValidateKey             uintptr
 	symFnRunOnWorkerThread       uintptr
 	symFnActiveAsyncFutures      uintptr
 	symFnComputeAsync            uintptr
@@ -393,6 +449,14 @@ func OpenWithOptions(opts scarf.LoadOptions) (*Library, error) {
 		return nil, err
 	}
 	if l.symFnTransformViaCallback, err = base.Sym("__scarf_fn_transform_via_callback"); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	if l.symFnResolveKey, err = base.Sym("__scarf_fn_resolve_key"); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	if l.symFnValidateKey, err = base.Sym("__scarf_fn_validate_key"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
@@ -885,6 +949,74 @@ func (l *Library) TransformViaCallback(data []byte, listener ProgressListener) [
 		panic(err)
 	}
 	return out
+}
+
+func (l *Library) ResolveKey(key string, resolver KeyResolver) (string, error) {
+	frame := scarf.AcquireFrame()
+	defer scarf.ReleaseFrame(frame)
+	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.StringData(key)))
+	frame.Args[1] = uintptr(len(key))
+	cbID1 := registerKeyResolver(resolver)
+	frame.Args[2] = uintptr(cbID1)
+	defer scarf.UnregisterCallback(cbID1)
+	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
+	status := scarf.Call(l.symFnResolveKey, frame.Args[:4])
+	runtime.KeepAlive(key)
+	switch status {
+	case scarf.StatusOK:
+		defer l.base.FreeBuf(frame.OutBuf)
+		r := scarf.NewWireReader(frame.OutBuf.Bytes())
+		var out string
+		var err error
+		out, err = r.ReadString()
+		if err != nil {
+			return "", err
+		}
+		return out, nil
+	case scarf.StatusErr:
+		defer l.base.FreeBuf(frame.OutBuf)
+		r := scarf.NewWireReader(frame.OutBuf.Bytes())
+		e, err := decodeMathError(r)
+		if err != nil {
+			return "", err
+		}
+		return "", e
+	case scarf.StatusPanic:
+		return "", l.base.TakePanic(frame.OutBuf)
+	default:
+		defer l.base.FreeBuf(frame.OutBuf)
+		return "", scarf.UnexpectedStatusError(status)
+	}
+}
+
+func (l *Library) ValidateKey(key string, resolver KeyResolver) error {
+	frame := scarf.AcquireFrame()
+	defer scarf.ReleaseFrame(frame)
+	frame.Args[0] = scarf.Ptr(unsafe.Pointer(unsafe.StringData(key)))
+	frame.Args[1] = uintptr(len(key))
+	cbID1 := registerKeyResolver(resolver)
+	frame.Args[2] = uintptr(cbID1)
+	defer scarf.UnregisterCallback(cbID1)
+	frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
+	status := scarf.Call(l.symFnValidateKey, frame.Args[:4])
+	runtime.KeepAlive(key)
+	switch status {
+	case scarf.StatusOK:
+		return nil
+	case scarf.StatusErr:
+		defer l.base.FreeBuf(frame.OutBuf)
+		r := scarf.NewWireReader(frame.OutBuf.Bytes())
+		msg, err := r.ReadString()
+		if err != nil {
+			return err
+		}
+		return &scarf.RustError{Message: msg}
+	case scarf.StatusPanic:
+		return l.base.TakePanic(frame.OutBuf)
+	default:
+		defer l.base.FreeBuf(frame.OutBuf)
+		return scarf.UnexpectedStatusError(status)
+	}
 }
 
 func (l *Library) RunOnWorkerThread(steps uint32, listener ProgressListener) uint32 {

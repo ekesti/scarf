@@ -124,6 +124,12 @@ pub mod demo {
         fn transform_blob(&self, data: &[u8]) -> Vec<u8>;
     }
 
+    #[scarf(callback)]
+    pub trait KeyResolver: Send + Sync {
+        fn resolve(&self, key: &str) -> Result<String, MathError>;
+        fn validate(&self, key: &str) -> Result<(), String>;
+    }
+
     #[scarf(object)]
     pub struct Counter {
         val: AtomicI64,
@@ -279,6 +285,16 @@ pub mod demo {
     #[scarf(export)]
     pub fn transform_via_callback(data: &[u8], listener: &dyn ProgressListener) -> Vec<u8> {
         listener.transform_blob(data)
+    }
+
+    #[scarf(export)]
+    pub fn resolve_key(key: &str, resolver: &dyn KeyResolver) -> Result<String, MathError> {
+        resolver.resolve(key)
+    }
+
+    #[scarf(export)]
+    pub fn validate_key(key: &str, resolver: &dyn KeyResolver) -> Result<(), String> {
+        resolver.validate(key)
     }
 
     #[scarf(export)]
