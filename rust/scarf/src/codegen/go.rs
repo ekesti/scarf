@@ -1252,7 +1252,11 @@ fn emit_wire_encode(out: &mut String, ty: &TypeRef, expr: &str, indent: &str) {
         TypeRef::String | TypeRef::StrRef => ln!(out, "{indent}w.WriteString({expr})"),
         TypeRef::BytesRef => ln!(out, "{indent}w.WriteBytes({expr})"),
         TypeRef::Pod(_) | TypeRef::Record(_) | TypeRef::Enum(_) => {
-            ln!(out, "{indent}{expr}.wireEncode(w)");
+            if expr.starts_with('*') {
+                ln!(out, "{indent}({expr}).wireEncode(w)");
+            } else {
+                ln!(out, "{indent}{expr}.wireEncode(w)");
+            }
         }
         TypeRef::Option(inner) => {
             ln!(out, "{indent}if {expr} == nil {{");

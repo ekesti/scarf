@@ -194,4 +194,40 @@ mod tests {
         );
         assert!(win.contains("//go:embed libs/windows_amd64/mylib.dll.gz"));
     }
+
+    #[test]
+    fn option_compound_fields_parenthesize_deref_for_wire_encode() {
+        let src = r#"
+#[scarf::bridge]
+pub mod layout {
+    #[scarf(pod)]
+    pub struct Size { pub w: f32, pub h: f32 }
+
+    #[scarf(export)]
+    pub enum Align { Start, Center, End }
+
+    #[scarf(record)]
+    pub struct Style {
+        pub align: Option<Align>,
+        pub size: Option<Size>,
+        pub nested: Option<Option<Align>>,
+    }
+
+    #[scarf(export)]
+    pub fn apply(style: Style) -> Style { style }
+}
+"#;
+        let schema = scarf_schema::parse::parse_source_file(src).unwrap();
+        let code = super::go::generate_bindings(
+            &schema,
+            "layout",
+            "layout",
+            super::DEFAULT_RUNTIME_IMPORT,
+            None,
+        );
+        assert!(code.contains("(*v.Align).wireEncode(w)"), "{code}");
+        assert!(code.contains("(*v.Size).wireEncode(w)"), "{code}");
+        assert!(code.contains("(**v.Nested).wireEncode(w)"), "{code}");
+        assert!(!code.contains("*v.Align.wireEncode(w)"), "{code}");
+    }
 }
