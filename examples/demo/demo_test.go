@@ -112,17 +112,14 @@ func TestZeroCopyCallerProvidedBufferAndOwnedBytes(t *testing.T) {
 		t.Fatal("expected error for small dst")
 	}
 
-	// Caller-provided Scratch with automatic grow-and-retry.
-	var scratch scarf.Scratch
-	pattern, err := scratch.WriteWithRetry(32, func(buf []byte) (int, int, error) {
-		need := int(lib.FillPatternInto(2048, buf))
-		if need > len(buf) {
-			return 0, need, nil
-		}
-		return need, need, nil
-	})
-	if err != nil {
-		t.Fatalf("Scratch.WriteWithRetry: %v", err)
+	// Caller-provided mutable slice with size probe + retry.
+	buf := make([]byte, 32)
+	if need := int(lib.FillPatternInto(2048, buf)); need != 2048 {
+		t.Fatalf("FillPatternInto probe = %d, want 2048", need)
+	}
+	pattern := make([]byte, 2048)
+	if wrote := int(lib.FillPatternInto(2048, pattern)); wrote != 2048 {
+		t.Fatalf("FillPatternInto wrote = %d, want 2048", wrote)
 	}
 	if len(pattern) != 2048 || pattern[250] != 250 || pattern[251] != 0 {
 		t.Fatalf("unexpected pattern len=%d [250]=%d [251]=%d", len(pattern), pattern[250], pattern[251])

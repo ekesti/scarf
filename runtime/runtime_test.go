@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
@@ -82,42 +81,6 @@ func TestWireRoundTrip(t *testing.T) {
 	}
 	if !r.EOF() {
 		t.Fatal("expected EOF")
-	}
-}
-
-func TestScratchWriteWithRetry(t *testing.T) {
-	var s Scratch
-	want := bytes.Repeat([]byte{0xab}, 1024)
-	calls := 0
-	got, err := s.WriteWithRetry(64, func(dst []byte) (int, int, error) {
-		calls++
-		if len(dst) < len(want) {
-			return 0, len(want), nil
-		}
-		copy(dst, want)
-		return len(want), len(want), nil
-	})
-	if err != nil {
-		t.Fatalf("WriteWithRetry: %v", err)
-	}
-	if calls != 2 {
-		t.Fatalf("calls = %d, want 2", calls)
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatal("payload mismatch")
-	}
-	// Second call fits without retry or reallocation.
-	calls = 0
-	got2, err := s.WriteWithRetry(64, func(dst []byte) (int, int, error) {
-		calls++
-		if len(dst) < len(want) {
-			return 0, len(want), nil
-		}
-		copy(dst, want)
-		return len(want), len(want), nil
-	})
-	if err != nil || !bytes.Equal(got2, want) {
-		t.Fatalf("second WriteWithRetry failed: %v", err)
 	}
 }
 

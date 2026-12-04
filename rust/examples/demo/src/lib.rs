@@ -196,7 +196,7 @@ pub mod demo {
     }
 
     /// Writes `count` pattern bytes into `dst` when `dst.len() >= count`.
-    /// Always returns `count` so callers can retry with a grown Scratch buffer.
+    /// Always returns `count` so callers can resize and retry.
     #[scarf(export)]
     pub fn fill_pattern_into(count: usize, dst: &mut [u8]) -> usize {
         if dst.len() >= count {
