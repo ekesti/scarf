@@ -10,10 +10,10 @@ import (
 )
 
 type ownedBytesState struct {
-	mu     sync.Mutex
-	lib    *Library
-	buf    Buf
-	closed bool
+	mu      sync.Mutex
+	symFree uintptr
+	buf     Buf
+	closed  bool
 }
 
 func (s *ownedBytesState) release() {
@@ -24,15 +24,12 @@ func (s *ownedBytesState) release() {
 	}
 	s.closed = true
 	buf := s.buf
-	lib := s.lib
+	symFree := s.symFree
 	s.buf = Buf{}
-	s.lib = nil
+	s.symFree = 0
 	s.mu.Unlock()
-	if lib != nil {
-		if buf.Ptr != 0 && buf.Cap != 0 {
-			rt.GP3(lib.symFree, buf.Ptr, buf.Len, buf.Cap)
-		}
-		_ = lib.release()
+	if symFree != 0 && buf.Ptr != 0 && buf.Cap != 0 {
+		rt.GP3(symFree, buf.Ptr, buf.Len, buf.Cap)
 	}
 }
 
@@ -48,10 +45,10 @@ func newOwnedBytes(lib *Library, buf Buf) *OwnedBytes {
 	if buf.Ptr == 0 || buf.Cap == 0 {
 		return &OwnedBytes{state: &ownedBytesState{buf: buf}}
 	}
-	if !lib.retain() {
+	if lib == nil || lib.symFree == 0 {
 		return &OwnedBytes{state: &ownedBytesState{closed: true}}
 	}
-	st := &ownedBytesState{lib: lib, buf: buf}
+	st := &ownedBytesState{symFree: lib.symFree, buf: buf}
 	ob := &OwnedBytes{state: st}
 	ob.cleanup = runtime.AddCleanup(ob, func(s *ownedBytesState) {
 		s.release()
@@ -98,24 +95,18 @@ const handleClosedBit int64 = 1 << 62
 type handleState struct {
 	// Low 62 bits count active references (1 for the open handle + 1 per Borrow).
 	// handleClosedBit is set once Close/cleanup begins. The last releaser that
-	// transitions refs to handleClosedBit drops the Rust Arc and releases lib.
+	// transitions refs to handleClosedBit drops the Rust Arc.
 	refs    atomic.Int64
-	lib     *Library
 	raw     uint64
 	symDrop uintptr
 }
 
 func (s *handleState) finalize() {
-	lib := s.lib
 	raw := s.raw
 	symDrop := s.symDrop
-	s.lib = nil
 	s.raw = 0
 	if raw != 0 && symDrop != 0 {
 		rt.ReenterGP1(symDrop, uintptr(raw))
-	}
-	if lib != nil {
-		_ = lib.release()
 	}
 }
 
@@ -143,12 +134,12 @@ type ObjectHandle struct {
 }
 
 func newObjectHandle(lib *Library, raw uint64, symDrop uintptr) *ObjectHandle {
-	if raw == 0 || symDrop == 0 || lib == nil || !lib.retain() {
+	if raw == 0 || symDrop == 0 || lib == nil {
 		st := &handleState{}
 		st.refs.Store(handleClosedBit)
 		return &ObjectHandle{state: st}
 	}
-	st := &handleState{lib: lib, raw: raw, symDrop: symDrop}
+	st := &handleState{raw: raw, symDrop: symDrop}
 	st.refs.Store(1)
 	h := &ObjectHandle{state: st}
 	h.cleanup = runtime.AddCleanup(h, func(s *handleState) {

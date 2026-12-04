@@ -11,10 +11,3 @@ func openSharedLib(path string) (uintptr, error) {
 func lookupSymbol(handle uintptr, name string) (uintptr, error) {
 	return purego.Dlsym(handle, name)
 }
-
-func closeSharedLib(handle uintptr) error {
-	if handle == 0 {
-		return nil
-	}
-	return purego.Dlclose(handle)
-}

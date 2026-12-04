@@ -538,9 +538,18 @@ func TestLoadFromEmbeddedCacheAndSHA256(t *testing.T) {
 	sum := sha256.Sum256(raw)
 	hexSum := hex.EncodeToString(sum[:])
 
+	// Use a best-effort cleanup temp dir instead of t.TempDir() because loaded
+	// native libraries stay resident for process lifetime, so Windows keeps the
+	// extracted DLL file locked until the test binary exits.
+	cacheDir, err := os.MkdirTemp("", "scarf-embedded-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(cacheDir) })
+
 	lib, err := Open(
 		scarf.WithEmbedded(raw),
-		scarf.WithCacheDir(t.TempDir()),
+		scarf.WithCacheDir(cacheDir),
 		scarf.WithSHA256(hexSum),
 	)
 	if err != nil {

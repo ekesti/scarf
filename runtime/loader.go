@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -84,8 +85,42 @@ type Library struct {
 	symFree       uintptr
 	symFuturePoll uintptr
 	symFutureDrop uintptr
-	refs          atomic.Int64 // 1 for the open Library + 1 per live handle/OwnedBytes/in-flight future
 	closed        atomic.Bool
+}
+
+var (
+	loadedLibsMu sync.Mutex
+	loadedLibs   = make(map[string]uintptr)
+)
+
+// openOrReuseSharedLib loads path at most once per process and keeps the
+// native image resident. Calling dlclose / FreeLibrary on a Rust cdylib is
+// unsafe while background threads, TLS destructors, or global state may still
+// execute code in the library (especially on Windows where FreeLibrary unmaps
+// executable pages as soon as the loader refcount hits zero).
+func openOrReuseSharedLib(path string) (uintptr, error) {
+	key := path
+	if abs, err := filepath.Abs(path); err == nil {
+		key = abs
+	}
+	if realPath, err := filepath.EvalSymlinks(key); err == nil {
+		key = realPath
+	}
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+
+	loadedLibsMu.Lock()
+	defer loadedLibsMu.Unlock()
+	if h, ok := loadedLibs[key]; ok {
+		return h, nil
+	}
+	h, err := openSharedLib(path)
+	if err != nil {
+		return 0, err
+	}
+	loadedLibs[key] = h
+	return h, nil
 }
 
 func PlatformLibFilename(stem string) string {
@@ -110,16 +145,10 @@ func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHa
 		}
 	}
 
-	h, err := openSharedLib(path)
+	h, err := openOrReuseSharedLib(path)
 	if err != nil {
 		return nil, fmt.Errorf("scarf: open %q: %w", path, err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = closeSharedLib(h)
-		}
-	}()
 
 	prefix := "__scarf_" + moduleName + "_"
 	reqSym := func(suffix string) (uintptr, error) {
@@ -186,7 +215,6 @@ func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHa
 		layouts = append(layouts, decodePodLayout(raw))
 	}
 
-	committed = true
 	lib := &Library{
 		handle:        h,
 		path:          path,
@@ -196,7 +224,6 @@ func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHa
 		symFuturePoll: symFuturePoll,
 		symFutureDrop: symFutureDrop,
 	}
-	lib.refs.Store(1)
 	return lib, nil
 }
 
@@ -234,30 +261,10 @@ func (l *Library) PodLayouts() []PodLayout {
 	return out
 }
 
-func (l *Library) retain() bool {
-	for {
-		cur := l.refs.Load()
-		if cur <= 0 {
-			return false
-		}
-		if l.refs.CompareAndSwap(cur, cur+1) {
-			return true
-		}
-	}
-}
-
-func (l *Library) release() error {
-	if l.refs.Add(-1) == 0 {
-		return closeSharedLib(l.handle)
-	}
-	return nil
-}
-
 func (l *Library) Sym(name string) (uintptr, error) {
-	if l.closed.Load() || !l.retain() {
+	if l.closed.Load() {
 		return 0, ErrClosedLibrary
 	}
-	defer func() { _ = l.release() }()
 
 	sym, err := lookupSymbol(l.handle, name)
 	if err != nil {
@@ -270,11 +277,7 @@ func (l *Library) FreeBuf(buf Buf) {
 	if buf.Ptr == 0 || buf.Cap == 0 {
 		return
 	}
-	if !l.retain() {
-		return
-	}
 	rt.GP3(l.symFree, buf.Ptr, buf.Len, buf.Cap)
-	_ = l.release()
 }
 
 func (l *Library) TakePanic(buf Buf) *PanicError {
@@ -302,11 +305,6 @@ func (l *Library) NewObjectHandle(raw uint64, symDrop uintptr) *ObjectHandle {
 // pending Rust work when ctx is canceled). When ctxErr is non-nil, outBuf is
 // empty and does not need to be freed.
 func (l *Library) AwaitFuture(ctx context.Context, futHandle uint64) (uintptr, Buf, error) {
-	if !l.retain() {
-		return 0, Buf{}, ErrClosedLibrary
-	}
-	defer func() { _ = l.release() }()
-
 	wakeCh := make(chan struct{}, 1)
 	wakeCBID := registerWakeChan(wakeCh)
 	defer unregisterWakeChan(wakeCBID)
@@ -337,11 +335,13 @@ func (l *Library) AwaitFuture(ctx context.Context, futHandle uint64) (uintptr, B
 	}
 }
 
+// Close marks the Library handle as closed so further Sym lookups fail with
+// ErrClosedLibrary. The underlying native cdylib stays mapped for the lifetime
+// of the process so live handles, OwnedBytes, and background Rust threads
+// remain safe.
 func (l *Library) Close() error {
-	if !l.closed.CompareAndSwap(false, true) {
-		return nil
-	}
-	return l.release()
+	l.closed.Store(true)
+	return nil
 }
 
 func resolveLibraryPath(opts LoadOptions) (string, error) {
