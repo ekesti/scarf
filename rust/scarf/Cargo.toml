@@ -13,6 +13,7 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [dependencies]
+flate2 = { workspace = true, optional = true }
 scarf-macros = { workspace = true, optional = true }
 scarf-schema = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
@@ -23,7 +24,7 @@ tokio = { version = "1", default-features = false, features = ["time"] }
 [features]
 default = ["macros"]
 cli = ["codegen"]
-codegen = ["dep:scarf-schema"]
+codegen = ["dep:flate2", "dep:scarf-schema"]
 macros = ["dep:scarf-macros"]
 tokio = ["dep:tokio"]
 

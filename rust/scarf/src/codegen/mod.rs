@@ -1,3 +1,4 @@
+pub mod bundle;
 mod go;
 
 use std::fs;
@@ -68,8 +69,14 @@ pub fn generate(opts: &GenerateOptions) -> Result<(), String> {
     fs::create_dir_all(&opts.out_dir)
         .map_err(|e| format!("create {}: {e}", opts.out_dir.display()))?;
 
-    let bindings_code =
-        go::generate_bindings(&schema, &opts.pkg, &opts.lib_name, &opts.runtime_import);
+    let crate_meta = bundle::detect_crate_meta(&opts.input, &opts.out_dir);
+    let bindings_code = go::generate_bindings(
+        &schema,
+        &opts.pkg,
+        &opts.lib_name,
+        &opts.runtime_import,
+        crate_meta.as_ref(),
+    );
     let abi_test_code =
         go::generate_abi_test(&schema, &opts.pkg, &opts.lib_name, &opts.runtime_import);
 

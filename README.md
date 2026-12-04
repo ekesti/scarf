@@ -137,7 +137,14 @@ scarf --input src/lib.rs --out ../go/math --pkg math --lib mylib --embed-dir lib
 
 To keep `main` free of compiled binaries while giving Go consumers zero-setup `go get`, build (and optionally `gzip -9`) the 6 `cdylib` targets into `libs/<os>_<arch>/` during CI release, run `scarf ... --embed-dir libs --embed-gzip`, and tag that detached release commit (`vX.Y.Z`) without merging binaries back into `main`.
 
-Generated embed files carry the `!scarf_noembed` build constraint. Applications importing multiple `scarf`-powered Go packages can build with `-tags scarf_noembed`, link the chosen Rust crates (`rlib`) into a single LTO-deduplicated `cdylib` (all exported symbols are module-namespaced), and pass that single bundle via `SetDefaultOptions(runtime.WithEmbedded(bundleBytes))` — `scarf` caches and `dlopen`s it once by content hash.
+Generated embed files carry the `!scarf_noembed` build constraint. Applications importing multiple `scarf`-powered Go packages can deduplicate Rust `std` and shared crates into one library without publishing Rust crates to crates.io:
+
+```sh
+scarf bundle --dir . --out .
+CGO_ENABLED=0 go build -tags scarf_noembed .
+```
+
+`scarf bundle` inspects `go list -deps` to discover every imported `scarf` Go package (reading Rust sources directly from `$GOMODCACHE` or local `replace` paths via `//scarf:crate`), links all discovered `rlib`s into a single LTO-deduplicated gzip-compressed `cdylib`, and emits `scarf_bundle_<os>_<arch>.go` (`//go:build <os> && <arch> && scarf_noembed`) so all packages share one extracted file and one `dlopen` handle.
 
 #### Performance
 

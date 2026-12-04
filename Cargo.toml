@@ -14,6 +14,7 @@ repository = "https://github.com/ekesti/scarf"
 license = "MIT"
 
 [workspace.dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 proc-macro2 = "1"
 quote = "1"
 scarf = { path = "rust/scarf", version = "0.1.0" }
