@@ -143,7 +143,7 @@ See [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](
 | `#[scarf(object)] struct` | `*Object` with `Close()` | Backed by `Arc<T>`; safe for concurrent Go calls |
 | `#[scarf(callback)] trait` | Go `interface` | Borrowed (`&dyn Trait`) or owned (`Box<dyn Trait>`) across Rust threads |
 | `Result<T, E>` | `(T, error)` | Rust panics also return `*runtime.PanicError` instead of aborting the process |
-| `#[scarf(export)] async fn` | `(ctx context.Context, ...) (T, error)` | Bridges any Rust `Future` via `Waker`; canceling `ctx` drops the `Future` |
+| `#[scarf(export)] async fn` | `(ctx context.Context, ...) (T, error)` | Bridges any Rust `Future` via `Waker`; canceling `ctx` drops the `Future` (enable the `tokio` feature for Tokio reactor-backed futures) |
 
 ## Loading Shared Libraries
 
