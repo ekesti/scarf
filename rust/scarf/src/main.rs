@@ -106,6 +106,10 @@ struct BundleArgs {
     /// Reusable Cargo workspace directory for building the bundle cdylib.
     #[arg(long)]
     work_dir: Option<PathBuf>,
+    /// Build a zero-glibc Linux Static-PIE binary (`*-unknown-linux-musl`)
+    /// for `-tags scarf_static` instead of a dynamic `cdylib`.
+    #[arg(long)]
+    static_pie: bool,
     /// Go import path for the scarf runtime package.
     #[arg(long, default_value = DEFAULT_RUNTIME_IMPORT)]
     runtime_import: String,
@@ -156,6 +160,7 @@ fn run_bundle(args: BundleArgs) -> Result<(), String> {
         include_tests: args.include_tests,
         extra_crates: args.extra_crates,
         work_dir: args.work_dir,
+        static_pie: args.static_pie,
         runtime_import: args.runtime_import,
         gofmt: !args.no_gofmt,
     })?;

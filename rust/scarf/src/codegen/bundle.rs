@@ -23,6 +23,7 @@ pub struct BundledPackage {
     pub import_path: String,
     pub crate_name: String,
     pub lib_ident: String,
+    pub module_name: Option<String>,
     pub crate_dir: PathBuf,
 }
 
@@ -59,6 +60,10 @@ pub struct BundleOptions {
     pub extra_crates: Vec<PathBuf>,
     /// Cargo workspace directory used to build the bundle `cdylib`.
     pub work_dir: Option<PathBuf>,
+    /// Build a zero-glibc Linux Static-PIE binary (`*-unknown-linux-musl`)
+    /// loaded in-process under `-tags scarf_static` instead of a dynamic
+    /// `cdylib`.
+    pub static_pie: bool,
     pub runtime_import: String,
     pub gofmt: bool,
 }
@@ -79,6 +84,7 @@ impl Default for BundleOptions {
             include_tests: false,
             extra_crates: Vec::new(),
             work_dir: None,
+            static_pie: false,
             runtime_import: DEFAULT_RUNTIME_IMPORT.to_string(),
             gofmt: true,
         }
@@ -106,10 +112,29 @@ pub fn bundle(opts: &BundleOptions) -> Result<BundleResult, String> {
         opts.goarch.as_deref(),
     )?;
 
+    if opts.static_pie && (goos != "linux" || (goarch != "amd64" && goarch != "arm64")) {
+        return Err(format!(
+            "--static-pie is only supported for linux/amd64 and linux/arm64 (got {goos}/{goarch})"
+        ));
+    }
+
+    let effective_target = match (&opts.target, opts.static_pie) {
+        (Some(t), _) => Some(t.clone()),
+        (None, true) if goarch == "arm64" => Some("aarch64-unknown-linux-musl".to_string()),
+        (None, true) => Some("x86_64-unknown-linux-musl".to_string()),
+        (None, false) => None,
+    };
+
     fs::create_dir_all(&opts.out_dir)
         .map_err(|e| format!("create {}: {e}", opts.out_dir.display()))?;
 
-    let packages = discover_packages(&opts.dir, opts.include_tests)?;
+    let packages = discover_packages_for_target(
+        &opts.dir,
+        opts.include_tests,
+        &goos,
+        &goarch,
+        opts.static_pie,
+    )?;
     let extra = resolve_extra_crates(&opts.extra_crates)?;
     if packages.is_empty() && extra.is_empty() {
         return Err(format!(
@@ -137,13 +162,29 @@ pub fn bundle(opts: &BundleOptions) -> Result<BundleResult, String> {
     let src_dir = work_dir.join("src");
     fs::create_dir_all(&src_dir).map_err(|e| format!("create {}: {e}", src_dir.display()))?;
 
-    let cargo_toml = render_bundle_cargo_toml(&opts.lib_name, &all_crates);
-    let lib_rs = render_bundle_lib_rs(&all_crates);
+    let cargo_toml = if opts.static_pie {
+        render_static_bundle_cargo_toml(&opts.lib_name, &all_crates)
+    } else {
+        render_bundle_cargo_toml(&opts.lib_name, &all_crates)
+    };
     write_if_changed(&work_dir.join("Cargo.toml"), &cargo_toml)?;
-    write_if_changed(&src_dir.join("lib.rs"), &lib_rs)?;
+    if opts.static_pie {
+        let _ = fs::remove_file(src_dir.join("lib.rs"));
+        let main_rs = render_static_bundle_main_rs(&all_crates);
+        write_if_changed(&src_dir.join("main.rs"), &main_rs)?;
+    } else {
+        let _ = fs::remove_file(src_dir.join("main.rs"));
+        let lib_rs = render_bundle_lib_rs(&all_crates);
+        write_if_changed(&src_dir.join("lib.rs"), &lib_rs)?;
+    }
 
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&work_dir).args(["build", "--release"]);
+    if opts.static_pie {
+        cmd.args(["--bin", &format!("{}-static", opts.lib_name)]);
+    } else {
+        cmd.arg("--lib");
+    }
     if opts.build_std {
         cmd.args([
             "-Z",
@@ -152,8 +193,22 @@ pub fn bundle(opts: &BundleOptions) -> Result<BundleResult, String> {
             "build-std-features=optimize_for_size",
         ]);
     }
-    if let Some(triple) = &opts.target {
+    if let Some(triple) = &effective_target {
         cmd.args(["--target", triple]);
+    }
+    if opts.static_pie {
+        let encoded = merge_encoded_rustflags(&[
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=pie",
+            "-C",
+            "strip=symbols",
+            "-C",
+            "link-arg=-Wl,--export-dynamic-symbol=__scarf_*",
+        ]);
+        cmd.env_remove("RUSTFLAGS")
+            .env("CARGO_ENCODED_RUSTFLAGS", encoded);
     }
     let status = cmd
         .status()
@@ -168,8 +223,12 @@ pub fn bundle(opts: &BundleOptions) -> Result<BundleResult, String> {
         return Err(msg);
     }
 
-    let raw_filename = platform_lib_filename(&goos, &opts.lib_name);
-    let built_path = match &opts.target {
+    let raw_filename = if opts.static_pie {
+        format!("{}-static", opts.lib_name)
+    } else {
+        platform_lib_filename(&goos, &opts.lib_name)
+    };
+    let built_path = match &effective_target {
         Some(triple) => work_dir
             .join("target")
             .join(triple)
@@ -179,6 +238,16 @@ pub fn bundle(opts: &BundleOptions) -> Result<BundleResult, String> {
     };
     let raw_data = fs::read(&built_path)
         .map_err(|e| format!("read built library {}: {e}", built_path.display()))?;
+    if opts.static_pie
+        && !raw_data
+            .windows(b"__scarf_static_trampoline\0".len())
+            .any(|w| w == b"__scarf_static_trampoline\0")
+    {
+        return Err(format!(
+            "built static-PIE {} does not export __scarf_static_trampoline (check linker flags)",
+            built_path.display()
+        ));
+    }
     let raw_bytes = raw_data.len() as u64;
 
     let stage_dir = opts
@@ -207,17 +276,32 @@ pub fn bundle(opts: &BundleOptions) -> Result<BundleResult, String> {
         .map_err(|e| format!("write {}: {e}", staged_path.display()))?;
 
     let embed_rel = format!("{embed_dir}/{goos}_{goarch}/{staged_filename}");
-    let go_code = generate_bundle_go(
-        &pkg_name,
-        &opts.runtime_import,
-        &embed_rel,
-        &goos,
-        &goarch,
-        &packages,
-    );
-    let go_file = opts
-        .out_dir
-        .join(format!("scarf_bundle_{goos}_{goarch}.go"));
+    let go_code = if opts.static_pie {
+        generate_static_bundle_go(
+            &pkg_name,
+            &opts.runtime_import,
+            &embed_rel,
+            &goos,
+            &goarch,
+            &packages,
+        )
+    } else {
+        generate_bundle_go(
+            &pkg_name,
+            &opts.runtime_import,
+            &embed_rel,
+            &goos,
+            &goarch,
+            &packages,
+        )
+    };
+    let go_file = if opts.static_pie {
+        opts.out_dir
+            .join(format!("scarf_bundle_{goos}_{goarch}_static.go"))
+    } else {
+        opts.out_dir
+            .join(format!("scarf_bundle_{goos}_{goarch}.go"))
+    };
     fs::write(&go_file, go_code).map_err(|e| format!("write {}: {e}", go_file.display()))?;
 
     if opts.gofmt {
@@ -274,8 +358,27 @@ fn path_to_slash(path: &Path) -> Option<String> {
 }
 
 pub fn discover_packages(dir: &Path, include_tests: bool) -> Result<Vec<BundledPackage>, String> {
+    let (goos, goarch) = resolve_go_target(None, None, None)?;
+    discover_packages_for_target(dir, include_tests, &goos, &goarch, false)
+}
+
+fn discover_packages_for_target(
+    dir: &Path,
+    include_tests: bool,
+    goos: &str,
+    goarch: &str,
+    static_pie: bool,
+) -> Result<Vec<BundledPackage>, String> {
     let mut cmd = Command::new("go");
-    cmd.current_dir(dir).arg("list").arg("-deps");
+    cmd.current_dir(dir)
+        .env("CGO_ENABLED", "0")
+        .env("GOOS", goos)
+        .env("GOARCH", goarch)
+        .arg("list")
+        .arg("-deps");
+    if static_pie {
+        cmd.args(["-tags", "scarf_static"]);
+    }
     if include_tests {
         cmd.arg("-test");
     }
@@ -318,6 +421,7 @@ fn inspect_go_package(import_path: &str, pkg_dir: &Path) -> Result<Option<Bundle
     };
 
     let mut directive: Option<CrateMeta> = None;
+    let mut module_name: Option<String> = None;
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -337,6 +441,7 @@ fn inspect_go_package(import_path: &str, pkg_dir: &Path) -> Result<Option<Bundle
                     "package {import_path} expects scarf protocol v{proto}, but this scarf CLI uses v{PROTOCOL_VERSION}"
                 ));
             }
+            module_name = parse_default_module_name(&src);
             directive = Some(meta);
             break;
         }
@@ -358,6 +463,7 @@ fn inspect_go_package(import_path: &str, pkg_dir: &Path) -> Result<Option<Bundle
         import_path: import_path.to_string(),
         crate_name,
         lib_ident,
+        module_name,
         crate_dir,
     }))
 }
@@ -399,6 +505,18 @@ fn parse_protocol_version(src: &str) -> Option<u32> {
     None
 }
 
+fn parse_default_module_name(src: &str) -> Option<String> {
+    for line in src.lines().take(40) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("DefaultModuleName")
+            && let Some((_, rhs)) = rest.split_once('=')
+        {
+            return parse_toml_string(rhs);
+        }
+    }
+    None
+}
+
 fn resolve_extra_crates(paths: &[PathBuf]) -> Result<Vec<BundledPackage>, String> {
     let mut out = Vec::with_capacity(paths.len());
     for raw in paths {
@@ -417,10 +535,12 @@ fn resolve_extra_crates(paths: &[PathBuf]) -> Result<Vec<BundledPackage>, String
             ));
         }
         let (crate_name, lib_ident) = read_cargo_crate_names(&manifest)?;
+        let module_name = detect_bridge_module_name(&crate_dir.join("src/lib.rs"));
         out.push(BundledPackage {
             import_path: String::new(),
             crate_name,
             lib_ident,
+            module_name,
             crate_dir,
         });
     }
@@ -534,16 +654,68 @@ pub fn resolve_go_target(
     ))
 }
 
+fn detect_bridge_module_name(lib_rs: &Path) -> Option<String> {
+    let src = fs::read_to_string(lib_rs).ok()?;
+    let mut saw_bridge = false;
+    for raw in src.lines() {
+        let line = raw.trim();
+        if line.contains("scarf::bridge") {
+            saw_bridge = true;
+            continue;
+        }
+        if saw_bridge {
+            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                continue;
+            }
+            if let Some(rest) = line
+                .strip_prefix("pub mod ")
+                .or_else(|| line.strip_prefix("mod "))
+            {
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !ident.is_empty() {
+                    return Some(ident);
+                }
+            }
+            saw_bridge = false;
+        }
+    }
+    None
+}
+
+fn merge_encoded_rustflags(extra: &[&str]) -> String {
+    let mut flags: Vec<String> = if let Ok(encoded) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+        if encoded.is_empty() {
+            Vec::new()
+        } else {
+            encoded.split('\x1f').map(str::to_string).collect()
+        }
+    } else if let Ok(raw) = std::env::var("RUSTFLAGS") {
+        raw.split_whitespace().map(str::to_string).collect()
+    } else {
+        Vec::new()
+    };
+    for f in extra {
+        flags.push((*f).to_string());
+    }
+    flags.join("\x1f")
+}
+
 fn render_bundle_cargo_toml(lib_name: &str, packages: &[BundledPackage]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "[package]");
     let _ = writeln!(out, "name = \"scarf-bundle\"");
     let _ = writeln!(out, "version = \"0.1.0\"");
     let _ = writeln!(out, "edition = \"2024\"");
-    let _ = writeln!(out, "publish = false\n");
+    let _ = writeln!(out, "publish = false");
+    let _ = writeln!(out, "autolib = false");
+    let _ = writeln!(out, "autobins = false\n");
     let _ = writeln!(out, "[workspace]\n");
     let _ = writeln!(out, "[lib]");
     let _ = writeln!(out, "name = {lib_name:?}");
+    let _ = writeln!(out, "path = \"src/lib.rs\"");
     let _ = writeln!(out, "crate-type = [\"cdylib\"]\n");
     let _ = writeln!(out, "[dependencies]");
     for pkg in packages {
@@ -565,6 +737,115 @@ fn render_bundle_lib_rs(packages: &[BundledPackage]) -> String {
     out
 }
 
+fn render_static_bundle_cargo_toml(lib_name: &str, packages: &[BundledPackage]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "[package]");
+    let _ = writeln!(out, "name = \"scarf-bundle\"");
+    let _ = writeln!(out, "version = \"0.1.0\"");
+    let _ = writeln!(out, "edition = \"2024\"");
+    let _ = writeln!(out, "publish = false");
+    let _ = writeln!(out, "autolib = false");
+    let _ = writeln!(out, "autobins = false\n");
+    let _ = writeln!(out, "[workspace]\n");
+    let _ = writeln!(out, "[[bin]]");
+    let _ = writeln!(out, "name = \"{lib_name}-static\"");
+    let _ = writeln!(out, "path = \"src/main.rs\"\n");
+    let _ = writeln!(out, "[dependencies]");
+    let _ = writeln!(
+        out,
+        "scarf = {{ version = {:?}, default-features = false }}",
+        env!("CARGO_PKG_VERSION")
+    );
+    for pkg in packages {
+        let path_str = pkg.crate_dir.to_string_lossy().replace('\\', "/");
+        let _ = writeln!(out, "{} = {{ path = {path_str:?} }}", pkg.crate_name);
+    }
+    let _ = writeln!(out, "\n[profile.release]");
+    let _ = writeln!(out, "strip = \"symbols\"");
+    let _ = writeln!(out, "lto = \"fat\"");
+    let _ = writeln!(out, "codegen-units = 1");
+    out
+}
+
+fn render_static_bundle_main_rs(packages: &[BundledPackage]) -> String {
+    let mut out = String::from("// Code generated by scarf bundle --static-pie. DO NOT EDIT.\n\n");
+    for pkg in packages {
+        let _ = writeln!(out, "extern crate {};", pkg.lib_ident);
+    }
+    let _ = writeln!(out);
+    let mods: Vec<&str> = packages
+        .iter()
+        .filter_map(|p| p.module_name.as_deref())
+        .collect();
+    if !mods.is_empty() {
+        let _ = writeln!(out, "unsafe extern \"C\" {{");
+        for m in &mods {
+            let _ = writeln!(
+                out,
+                "    fn __scarf_{m}_abi_info(out: *mut core::ffi::c_void);"
+            );
+        }
+        let _ = writeln!(out, "}}\n");
+    }
+    let _ = writeln!(out, "fn main() {{");
+    for m in &mods {
+        let _ = writeln!(
+            out,
+            "    core::hint::black_box(__scarf_{m}_abi_info as *const ());"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "    scarf::__private::static_runtime::run_static_main();"
+    );
+    let _ = writeln!(out, "}}");
+    out
+}
+
+pub fn generate_static_bundle_go(
+    pkg_name: &str,
+    runtime_import: &str,
+    embed_rel: &str,
+    goos: &str,
+    goarch: &str,
+    packages: &[BundledPackage],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Code generated by scarf bundle --static-pie. DO NOT EDIT.\n"
+    );
+    let _ = writeln!(
+        out,
+        "//go:build {goos} && {goarch} && scarf_static && scarf_noembed\n"
+    );
+    let _ = writeln!(out, "package {pkg_name}\n");
+    let _ = writeln!(out, "import (");
+    let _ = writeln!(out, "\t_ \"embed\"");
+    if !packages.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "\t{}", super::format_runtime_import(runtime_import));
+        for (idx, pkg) in packages.iter().enumerate() {
+            let _ = writeln!(out, "\tscarfpkg{idx} {:?}", pkg.import_path);
+        }
+    }
+    let _ = writeln!(out, ")\n");
+    let _ = writeln!(out, "//go:embed {embed_rel}");
+    let _ = writeln!(out, "var scarfEmbeddedStaticBundle []byte");
+    if !packages.is_empty() {
+        let _ = writeln!(out, "\nfunc init() {{");
+        let _ = writeln!(
+            out,
+            "\topt := scarf.WithEmbedded(scarfEmbeddedStaticBundle)"
+        );
+        for idx in 0..packages.len() {
+            let _ = writeln!(out, "\tscarfpkg{idx}.SetDefaultOptions(opt)");
+        }
+        let _ = writeln!(out, "}}");
+    }
+    out
+}
+
 pub fn generate_bundle_go(
     pkg_name: &str,
     runtime_import: &str,
@@ -578,20 +859,25 @@ pub fn generate_bundle_go(
     let _ = writeln!(out, "//go:build {goos} && {goarch} && scarf_noembed\n");
     let _ = writeln!(out, "package {pkg_name}\n");
     let _ = writeln!(out, "import (");
-    let _ = writeln!(out, "\t_ \"embed\"\n");
-    let _ = writeln!(out, "\t{}", super::format_runtime_import(runtime_import));
-    for (idx, pkg) in packages.iter().enumerate() {
-        let _ = writeln!(out, "\tscarfpkg{idx} {:?}", pkg.import_path);
+    let _ = writeln!(out, "\t_ \"embed\"");
+    if !packages.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "\t{}", super::format_runtime_import(runtime_import));
+        for (idx, pkg) in packages.iter().enumerate() {
+            let _ = writeln!(out, "\tscarfpkg{idx} {:?}", pkg.import_path);
+        }
     }
     let _ = writeln!(out, ")\n");
     let _ = writeln!(out, "//go:embed {embed_rel}");
-    let _ = writeln!(out, "var scarfEmbeddedBundle []byte\n");
-    let _ = writeln!(out, "func init() {{");
-    let _ = writeln!(out, "\topt := scarf.WithEmbedded(scarfEmbeddedBundle)");
-    for idx in 0..packages.len() {
-        let _ = writeln!(out, "\tscarfpkg{idx}.SetDefaultOptions(opt)");
+    let _ = writeln!(out, "var scarfEmbeddedBundle []byte");
+    if !packages.is_empty() {
+        let _ = writeln!(out, "\nfunc init() {{");
+        let _ = writeln!(out, "\topt := scarf.WithEmbedded(scarfEmbeddedBundle)");
+        for idx in 0..packages.len() {
+            let _ = writeln!(out, "\tscarfpkg{idx}.SetDefaultOptions(opt)");
+        }
+        let _ = writeln!(out, "}}");
     }
-    let _ = writeln!(out, "}}");
     out
 }
 
@@ -637,12 +923,14 @@ mod tests {
                 import_path: "github.com/zerocgo/lyon".to_string(),
                 crate_name: "zerocgo-lyon".to_string(),
                 lib_ident: "zerocgo_lyon".to_string(),
+                module_name: Some("lyon".to_string()),
                 crate_dir: PathBuf::from("/tmp/lyon/rust/native"),
             },
             BundledPackage {
                 import_path: "github.com/zerocgo/resvg".to_string(),
                 crate_name: "zerocgo-resvg".to_string(),
                 lib_ident: "zerocgo_resvg".to_string(),
+                module_name: Some("resvg".to_string()),
                 crate_dir: PathBuf::from("/tmp/resvg/rust/native"),
             },
         ];
@@ -658,5 +946,37 @@ mod tests {
         assert!(go.contains("//go:embed scarf_bundle_libs/linux_amd64/libscarf_bundle.so.gz"));
         assert!(go.contains("scarfpkg0.SetDefaultOptions(opt)"));
         assert!(go.contains("scarfpkg1.SetDefaultOptions(opt)"));
+
+        let static_go = generate_static_bundle_go(
+            "main",
+            DEFAULT_RUNTIME_IMPORT,
+            "scarf_bundle_libs/linux_amd64/scarf_bundle-static.gz",
+            "linux",
+            "amd64",
+            &pkgs,
+        );
+        assert!(static_go.contains("//go:build linux && amd64 && scarf_static && scarf_noembed"));
+        assert!(
+            static_go.contains("//go:embed scarf_bundle_libs/linux_amd64/scarf_bundle-static.gz")
+        );
+
+        let main_rs = render_static_bundle_main_rs(&pkgs);
+        assert!(main_rs.contains("__scarf_lyon_abi_info"));
+        assert!(main_rs.contains("__scarf_resvg_abi_info"));
+        assert!(main_rs.contains("scarf::__private::static_runtime::run_static_main()"));
+
+        // Extra-crate-only bundles (zero discovered Go packages) must not emit
+        // unused `opt` variables or unused imports.
+        let empty_static_go = generate_static_bundle_go(
+            "main",
+            DEFAULT_RUNTIME_IMPORT,
+            "scarf_bundle_libs/linux_amd64/scarf_bundle-static.gz",
+            "linux",
+            "amd64",
+            &[],
+        );
+        assert!(!empty_static_go.contains("opt :="));
+        assert!(!empty_static_go.contains("func init()"));
+        assert!(empty_static_go.contains("var scarfEmbeddedStaticBundle []byte"));
     }
 }

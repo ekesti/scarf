@@ -161,7 +161,7 @@ mod tests {
             "amd64",
             false,
         );
-        assert!(linux.contains("//go:build linux && amd64 && !scarf_noembed"));
+        assert!(linux.contains("//go:build linux && amd64 && !scarf_noembed && !scarf_static"));
         assert!(linux.contains("//go:embed libs/linux_amd64/libmylib.so"));
         assert!(linux.contains("SetDefaultOptions(scarf.WithEmbedded(embeddedLib))"));
 
@@ -175,7 +175,7 @@ mod tests {
             "amd64",
             true,
         );
-        assert!(linux_gz.contains("//go:build linux && amd64 && !scarf_noembed"));
+        assert!(linux_gz.contains("//go:build linux && amd64 && !scarf_noembed && !scarf_static"));
         assert!(linux_gz.contains("//go:embed libs/linux_amd64/libmylib.so.gz"));
 
         let mac = generate_embed_file(
