@@ -17,6 +17,32 @@ macro_rules! ln {
     }};
 }
 
+pub fn validate_go_names(schema: &Schema) -> Result<(), String> {
+    const RESERVED: &[&str] = &[
+        "Open",
+        "SetDefaultOptions",
+        "DefaultLibName",
+        "DefaultEnvVar",
+        "DefaultModuleName",
+        "ExpectedProtocolVersion",
+        "ExpectedSchemaHash",
+        "Library",
+    ];
+    for f in schema.all_functions() {
+        if f.has_self {
+            continue;
+        }
+        let (_, _, go_name) = func_signature_parts(f, None);
+        if RESERVED.contains(&go_name.as_str()) {
+            return Err(format!(
+                "exported Rust function `{}` maps to reserved Go identifier `{go_name}` (rename the Rust function or wrap it in a type)",
+                f.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn generate_bindings(
     schema: &Schema,
     pkg: &str,
@@ -293,13 +319,6 @@ pub fn platform_lib_filename(os: &str, lib_name: &str) -> String {
     }
 }
 
-pub fn static_lib_filename(os: &str, lib_name: &str) -> String {
-    match os {
-        "windows" => format!("{lib_name}.lib"),
-        _ => format!("lib{lib_name}.a"),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn generate_embed_file(
     module_name: &str,
@@ -364,13 +383,13 @@ fn emit_callback_interface(out: &mut String, cb: &CallbackDef) {
         out,
         "\treturn scarf.RegisterCallback(func(methodID uintptr, req []byte, w *scarf.WireWriter) error {{"
     );
-    ln!(out, "\t\tr := scarf.NewWireReader(req)");
     ln!(out, "\t\tswitch methodID {{");
     for (mid, m) in cb.methods.iter().enumerate() {
         let mname = to_pascal(&m.name);
         ln!(out, "\t\tcase {mid}:");
         let mut arg_names = Vec::with_capacity(m.params.len());
         if !m.params.is_empty() {
+            ln!(out, "\t\t\tr := scarf.NewWireReader(req)");
             ln!(out, "\t\t\tvar err error");
         }
         for (pi, p) in m.params.iter().enumerate() {

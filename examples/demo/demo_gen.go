@@ -265,9 +265,9 @@ func registerProgressListener(impl ProgressListener) uint64 {
 		panic("scarf: nil ProgressListener callback")
 	}
 	return scarf.RegisterCallback(func(methodID uintptr, req []byte, w *scarf.WireWriter) error {
-		r := scarf.NewWireReader(req)
 		switch methodID {
 		case 0:
+			r := scarf.NewWireReader(req)
 			var err error
 			var arg0 uint32
 			arg0, err = r.ReadU32()
@@ -283,6 +283,7 @@ func registerProgressListener(impl ProgressListener) uint64 {
 			w.WriteBool(res)
 			return nil
 		case 1:
+			r := scarf.NewWireReader(req)
 			var err error
 			var arg0 []byte
 			arg0, err = r.ReadBytesCopy()
@@ -308,9 +309,9 @@ func registerKeyResolver(impl KeyResolver) uint64 {
 		panic("scarf: nil KeyResolver callback")
 	}
 	return scarf.RegisterCallback(func(methodID uintptr, req []byte, w *scarf.WireWriter) error {
-		r := scarf.NewWireReader(req)
 		switch methodID {
 		case 0:
+			r := scarf.NewWireReader(req)
 			var err error
 			var arg0 string
 			arg0, err = r.ReadString()
@@ -331,6 +332,7 @@ func registerKeyResolver(impl KeyResolver) uint64 {
 			w.WriteString(res)
 			return nil
 		case 1:
+			r := scarf.NewWireReader(req)
 			var err error
 			var arg0 string
 			arg0, err = r.ReadString()

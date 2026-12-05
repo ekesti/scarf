@@ -68,6 +68,7 @@ pub fn generate(opts: &GenerateOptions) -> Result<(), String> {
         .map_err(|e| format!("read {}: {e}", opts.input.display()))?;
     let schema = scarf_schema::parse::parse_source_file_module(&src, opts.module.as_deref())
         .map_err(|e| format!("parse schema {}: {e}", opts.input.display()))?;
+    go::validate_go_names(&schema)?;
     let embed_dir = opts
         .embed_dir
         .as_deref()
@@ -241,5 +242,43 @@ pub mod layout {
         assert!(code.contains("type Align uint32"), "{code}");
         assert!(code.contains("AlignStart Align = 0"), "{code}");
         assert!(code.contains("func (v Align) String() string"), "{code}");
+    }
+
+    #[test]
+    fn zero_arg_callback_omits_unused_wire_reader_and_reserved_names_rejected() {
+        let cb_src = r#"
+#[scarf::bridge]
+pub mod cbmod {
+    #[scarf(callback)]
+    pub trait Done {
+        fn on_complete(&self);
+    }
+
+    #[scarf(export)]
+    pub fn run(cb: &dyn Done) { cb.on_complete(); }
+}
+"#;
+        let schema = scarf_schema::parse::parse_source_file(cb_src).unwrap();
+        let code = super::go::generate_bindings(
+            &schema,
+            "cbmod",
+            "cbmod",
+            super::DEFAULT_RUNTIME_IMPORT,
+            None,
+        );
+        assert!(
+            !code.contains("r := scarf.NewWireReader(req)"),
+            "zero-arg callback must not emit unused wire reader:\n{code}"
+        );
+
+        let bad_src = r#"
+#[scarf::bridge]
+pub mod badmod {
+    #[scarf(export)]
+    pub fn open(path: &str) -> bool { !path.is_empty() }
+}
+"#;
+        let bad_schema = scarf_schema::parse::parse_source_file(bad_src).unwrap();
+        assert!(super::go::validate_go_names(&bad_schema).is_err());
     }
 }
