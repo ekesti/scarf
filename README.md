@@ -145,6 +145,8 @@ Generated embed files carry the `!scarf_noembed` build constraint. Apps importin
 
 ```sh
 scarf bundle --dir . --out .
+# Or customize Cargo features per crate (ABI stays identical):
+scarf bundle --dir . --out . -F zerocgo-resvg=no-default,svgz -F zerocgo-image=no-default,png,webp,resize
 CGO_ENABLED=0 go build -tags scarf_noembed .
 ```
 

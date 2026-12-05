@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use scarf::codegen::bundle::{BundleMode, BundleOptions, bundle};
+use scarf::codegen::bundle::{
+    BundleMode, BundleOptions, CrateFeatureConfig, bundle, parse_crate_feature_spec,
+};
 use scarf::codegen::{DEFAULT_RUNTIME_IMPORT, GenerateOptions, generate};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -129,6 +132,10 @@ struct BundleArgs {
     /// Additional local Rust crate directories to link into the same bundle.
     #[arg(long = "extra-crate")]
     extra_crates: Vec<PathBuf>,
+    /// Per-crate Cargo feature overrides
+    /// (`<crate>=[no-default,][feat1,feat2,...]`).
+    #[arg(short = 'F', long = "crate-features", value_name = "SPEC")]
+    crate_features: Vec<String>,
     /// Reusable Cargo workspace directory for building the bundle cdylib.
     #[arg(long)]
     work_dir: Option<PathBuf>,
@@ -168,6 +175,24 @@ fn run_gen(args: GenArgs) -> Result<(), String> {
 }
 
 fn run_bundle(args: BundleArgs) -> Result<(), String> {
+    let mut crate_features = BTreeMap::<String, CrateFeatureConfig>::new();
+    for spec in &args.crate_features {
+        let (name, cfg) = parse_crate_feature_spec(spec)?;
+        crate_features
+            .entry(name)
+            .and_modify(|existing| {
+                if !cfg.default_features {
+                    existing.default_features = false;
+                }
+                for f in &cfg.features {
+                    if !existing.features.contains(f) {
+                        existing.features.push(f.clone());
+                    }
+                }
+            })
+            .or_insert(cfg);
+    }
+
     let res = bundle(&BundleOptions {
         dir: args.dir,
         out_dir: args.out,
@@ -182,6 +207,7 @@ fn run_bundle(args: BundleArgs) -> Result<(), String> {
         build_std: args.build_std,
         include_tests: args.include_tests,
         extra_crates: args.extra_crates,
+        crate_features,
         work_dir: args.work_dir,
         runtime_import: args.runtime_import,
         gofmt: !args.no_gofmt,

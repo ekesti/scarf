@@ -38,6 +38,55 @@ impl BundleMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrateFeatureConfig {
+    pub default_features: bool,
+    pub features: Vec<String>,
+}
+
+/// Parses a `--crate-features` spec of the form
+/// `<crate>=[no-default,][feat1,feat2,...]`.
+///
+/// Examples:
+/// - `zerocgo-resvg=no-default,svgz` -> `default_features: false, features:
+///   ["svgz"]`
+/// - `zerocgo-resvg=no-default` -> `default_features: false, features: []`
+/// - `zerocgo-image=tiff,qoi` -> `default_features: true, features: ["tiff",
+///   "qoi"]`
+pub fn parse_crate_feature_spec(spec: &str) -> Result<(String, CrateFeatureConfig), String> {
+    let Some((raw_name, raw_feats)) = spec.split_once('=') else {
+        return Err(format!(
+            "invalid --crate-features {spec:?}: expected <crate>=[no-default,][feat1,feat2,...]"
+        ));
+    };
+    let crate_name = raw_name.trim();
+    if crate_name.is_empty() {
+        return Err(format!(
+            "invalid --crate-features {spec:?}: empty crate name"
+        ));
+    }
+    let mut default_features = true;
+    let mut features = Vec::new();
+    for tok in raw_feats
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if tok == "no-default" || tok == "none" {
+            default_features = false;
+        } else if !features.iter().any(|f| f == tok) {
+            features.push(tok.to_string());
+        }
+    }
+    Ok((
+        crate_name.to_string(),
+        CrateFeatureConfig {
+            default_features,
+            features,
+        },
+    ))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CrateMeta {
     pub name: String,
     pub rel_path: String,
@@ -86,6 +135,9 @@ pub struct BundleOptions {
     /// Additional local Rust crate directories (e.g. host app crates) to link
     /// into the same deduplicated bundle.
     pub extra_crates: Vec<PathBuf>,
+    /// Per-crate Cargo feature overrides keyed by Cargo package name (e.g.
+    /// `"zerocgo-resvg"`).
+    pub crate_features: BTreeMap<String, CrateFeatureConfig>,
     /// Cargo workspace directory used to build the bundle.
     pub work_dir: Option<PathBuf>,
     pub runtime_import: String,
@@ -108,6 +160,7 @@ impl Default for BundleOptions {
             build_std: false,
             include_tests: false,
             extra_crates: Vec::new(),
+            crate_features: BTreeMap::new(),
             work_dir: None,
             runtime_import: DEFAULT_RUNTIME_IMPORT.to_string(),
             gofmt: true,
@@ -164,6 +217,7 @@ pub fn bundle(opts: &BundleOptions) -> Result<BundleResult, String> {
         }
     }
     validate_unique_bridge_modules(&all_crates)?;
+    validate_crate_features(&all_crates, &opts.crate_features)?;
 
     let (inferred_pkg, out_import_path) =
         infer_go_package_info(&opts.out_dir, &goos, &goarch, cgo_enabled).unzip();
@@ -187,7 +241,8 @@ pub fn bundle(opts: &BundleOptions) -> Result<BundleResult, String> {
     let src_dir = work_dir.join("src");
     fs::create_dir_all(&src_dir).map_err(|e| format!("create {}: {e}", src_dir.display()))?;
 
-    let cargo_toml = render_bundle_cargo_toml(&opts.lib_name, &all_crates, mode);
+    let cargo_toml =
+        render_bundle_cargo_toml(&opts.lib_name, &all_crates, &opts.crate_features, mode);
     let lib_rs = render_bundle_lib_rs(&all_crates, mode);
     write_if_changed(&work_dir.join("Cargo.toml"), &cargo_toml)?;
     write_if_changed(&src_dir.join("lib.rs"), &lib_rs)?;
@@ -873,9 +928,26 @@ fn is_safe_flag_arg(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
 }
 
+fn validate_crate_features(
+    crates: &[BundledPackage],
+    crate_features: &BTreeMap<String, CrateFeatureConfig>,
+) -> Result<(), String> {
+    for name in crate_features.keys() {
+        if !crates.iter().any(|p| p.crate_name == *name) {
+            let known: Vec<&str> = crates.iter().map(|p| p.crate_name.as_str()).collect();
+            return Err(format!(
+                "--crate-features references unknown crate {name:?} (discovered crates: {})",
+                known.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn render_bundle_cargo_toml(
     lib_name: &str,
     packages: &[BundledPackage],
+    crate_features: &BTreeMap<String, CrateFeatureConfig>,
     mode: BundleMode,
 ) -> String {
     let (crate_type, strip_mode) = match mode {
@@ -895,7 +967,23 @@ fn render_bundle_cargo_toml(
     let _ = writeln!(out, "[dependencies]");
     for pkg in packages {
         let path_str = pkg.crate_dir.to_string_lossy().replace('\\', "/");
-        let _ = writeln!(out, "{} = {{ path = {path_str:?} }}", pkg.crate_name);
+        match crate_features.get(&pkg.crate_name) {
+            Some(cfg) => {
+                let mut fields = vec![format!("path = {path_str:?}")];
+                if !cfg.default_features {
+                    fields.push("default-features = false".to_string());
+                }
+                if !cfg.features.is_empty() {
+                    let feats: Vec<String> =
+                        cfg.features.iter().map(|f| format!("{f:?}")).collect();
+                    fields.push(format!("features = [{}]", feats.join(", ")));
+                }
+                let _ = writeln!(out, "{} = {{ {} }}", pkg.crate_name, fields.join(", "));
+            }
+            None => {
+                let _ = writeln!(out, "{} = {{ path = {path_str:?} }}", pkg.crate_name);
+            }
+        }
     }
     let _ = writeln!(out, "\n[profile.release]");
     let _ = writeln!(out, "strip = {strip_mode:?}");
@@ -1318,9 +1406,33 @@ mod tests {
         assert!(lib_rs.contains("__scarf_resvg_lookup"));
         assert!(lib_rs.contains("pub unsafe extern \"C\" fn __scarf_bundle_lookup"));
 
-        // Cargo.toml switches crate-type and strip cleanly.
-        let static_toml = render_bundle_cargo_toml("scarf_bundle", &pkgs, BundleMode::Static);
+        // Cargo.toml switches crate-type, strip, and per-crate feature
+        // overrides cleanly.
+        let mut feats = BTreeMap::new();
+        let (k1, v1) = parse_crate_feature_spec("zerocgo-resvg=no-default,svgz").unwrap();
+        let (k2, v2) = parse_crate_feature_spec("zerocgo-lyon=svg").unwrap();
+        feats.insert(k1, v1);
+        feats.insert(k2, v2);
+        let static_toml =
+            render_bundle_cargo_toml("scarf_bundle", &pkgs, &feats, BundleMode::Static);
         assert!(static_toml.contains("crate-type = [\"staticlib\"]"));
         assert!(static_toml.contains("strip = \"debuginfo\""));
+        assert!(
+            static_toml.contains("zerocgo-resvg = { path = \"/tmp/resvg/rust/native\", default-features = false, features = [\"svgz\"] }"),
+            "{static_toml}"
+        );
+        assert!(
+            static_toml.contains(
+                "zerocgo-lyon = { path = \"/tmp/lyon/rust/native\", features = [\"svg\"] }"
+            ),
+            "{static_toml}"
+        );
+        assert!(validate_crate_features(&pkgs, &feats).is_ok());
+
+        let mut bad_feats = BTreeMap::new();
+        let (bk, bv) = parse_crate_feature_spec("zerocgo-missing=no-default").unwrap();
+        bad_feats.insert(bk, bv);
+        assert!(validate_crate_features(&pkgs, &bad_feats).is_err());
+        assert!(parse_crate_feature_spec("missing-equals").is_err());
     }
 }
