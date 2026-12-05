@@ -8,17 +8,41 @@ package dlfcn
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
-static uintptr_t scarf_dlopen(const char *path, int flags) {
-	return (uintptr_t)dlopen(path, flags);
+static char *scarf_copy_dlerror(void) {
+	const char *e = dlerror();
+	if (e == NULL) {
+		return NULL;
+	}
+	return strdup(e);
 }
 
-static uintptr_t scarf_dlopen_self(int flags) {
-	return (uintptr_t)dlopen(NULL, flags);
+static uintptr_t scarf_dlopen(const char *path, int flags, char **err_out) {
+	dlerror();
+	void *h = dlopen(path, flags);
+	if (h == NULL && err_out != NULL) {
+		*err_out = scarf_copy_dlerror();
+	}
+	return (uintptr_t)h;
 }
 
-static uintptr_t scarf_dlsym(uintptr_t handle, const char *name) {
-	return (uintptr_t)dlsym((void *)handle, name);
+static uintptr_t scarf_dlopen_self(int flags, char **err_out) {
+	dlerror();
+	void *h = dlopen(NULL, flags);
+	if (h == NULL && err_out != NULL) {
+		*err_out = scarf_copy_dlerror();
+	}
+	return (uintptr_t)h;
+}
+
+static uintptr_t scarf_dlsym(uintptr_t handle, const char *name, char **err_out) {
+	dlerror();
+	void *sym = dlsym((void *)handle, name);
+	if (sym == NULL && err_out != NULL) {
+		*err_out = scarf_copy_dlerror();
+	}
+	return (uintptr_t)sym;
 }
 */
 import "C"
@@ -28,9 +52,10 @@ import (
 	"unsafe"
 )
 
-func dlErrorString(fallback string) error {
-	if msg := C.dlerror(); msg != nil {
-		return errors.New(C.GoString(msg))
+func takeError(cErr *C.char, fallback string) error {
+	if cErr != nil {
+		defer C.free(unsafe.Pointer(cErr))
+		return errors.New(C.GoString(cErr))
 	}
 	return errors.New(fallback)
 }
@@ -38,17 +63,19 @@ func dlErrorString(fallback string) error {
 func Open(path string) (uintptr, error) {
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
-	h := C.scarf_dlopen(cpath, C.RTLD_NOW|C.RTLD_LOCAL)
+	var cErr *C.char
+	h := C.scarf_dlopen(cpath, C.RTLD_NOW|C.RTLD_LOCAL, &cErr)
 	if h == 0 {
-		return 0, dlErrorString("dlopen failed")
+		return 0, takeError(cErr, "dlopen failed")
 	}
 	return uintptr(h), nil
 }
 
 func OpenSelf() (uintptr, error) {
-	h := C.scarf_dlopen_self(C.RTLD_NOW | C.RTLD_LOCAL)
+	var cErr *C.char
+	h := C.scarf_dlopen_self(C.RTLD_NOW|C.RTLD_LOCAL, &cErr)
 	if h == 0 {
-		return 0, dlErrorString("dlopen(NULL) failed")
+		return 0, takeError(cErr, "dlopen(NULL) failed")
 	}
 	return uintptr(h), nil
 }
@@ -56,9 +83,10 @@ func OpenSelf() (uintptr, error) {
 func Sym(handle uintptr, name string) (uintptr, error) {
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
-	sym := C.scarf_dlsym(C.uintptr_t(handle), cname)
+	var cErr *C.char
+	sym := C.scarf_dlsym(C.uintptr_t(handle), cname, &cErr)
 	if sym == 0 {
-		return 0, dlErrorString("symbol not found")
+		return 0, takeError(cErr, "symbol not found")
 	}
 	return uintptr(sym), nil
 }

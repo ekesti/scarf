@@ -207,9 +207,17 @@ func TestExtractEmbeddedGzip(t *testing.T) {
 }
 
 func TestWithSelfAndOpenSelfLib(t *testing.T) {
-	opts := ApplyOptions(LoadOptions{Name: "demo"}, WithSelf())
-	if !opts.Self {
-		t.Fatal("WithSelf did not set LoadOptions.Self")
+	opts := ApplyOptions(LoadOptions{Name: "demo", Embedded: []byte("old")}, WithSelf())
+	if !opts.Self || opts.Embedded != nil {
+		t.Fatalf("WithSelf did not set Self and clear Embedded: %+v", opts)
+	}
+	sysOpts := ApplyOptions(LoadOptions{Name: "demo", Embedded: []byte("old"), Self: true}, WithSystemLib("bundle"))
+	if sysOpts.Name != "bundle" || sysOpts.Embedded != nil || sysOpts.Self || sysOpts.StaticLookup != 0 {
+		t.Fatalf("WithSystemLib did not clear embedded/self state: %+v", sysOpts)
+	}
+	staticOpts := ApplyOptions(LoadOptions{Name: "demo", Embedded: []byte("old"), Self: true}, WithStaticLookup(0x1234))
+	if staticOpts.StaticLookup != 0x1234 || staticOpts.Embedded != nil || staticOpts.Self {
+		t.Fatalf("WithStaticLookup did not clear embedded/self state: %+v", staticOpts)
 	}
 	if _, err := openSelfLib(); err != nil {
 		t.Fatalf("openSelfLib: %v", err)
@@ -217,6 +225,25 @@ func TestWithSelfAndOpenSelfLib(t *testing.T) {
 	// Missing module symbols in current process should report a lookup error on "<self>".
 	if _, err := Open(opts, "nonexistent_self_module", 1, 0); err == nil {
 		t.Fatal("expected Open with WithSelf() on nonexistent module to fail")
+	}
+}
+
+func TestSearchDirDotReturnsAbsolutePath(t *testing.T) {
+	tmp := t.TempDir()
+	fname := PlatformLibFilename("dotlib")
+	if err := os.WriteFile(filepath.Join(tmp, fname), []byte("ok"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(tmp)
+	got, err := resolveLibraryPath(LoadOptions{
+		Name:       "dotlib",
+		SearchDirs: []string{"."},
+	})
+	if err != nil {
+		t.Fatalf("resolveLibraryPath(.): %v", err)
+	}
+	if !filepath.IsAbs(got) {
+		t.Fatalf("resolveLibraryPath(.) returned non-absolute path %q (would be misread as bare soname by dlopen)", got)
 	}
 }
 

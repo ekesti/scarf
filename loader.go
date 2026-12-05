@@ -29,6 +29,7 @@ type LoadOptions struct {
 	Embedded       []byte
 	CacheDir       string
 	Self           bool
+	StaticLookup   uintptr
 }
 
 // Option configures a LoadOptions value passed to Open or Init.
@@ -62,7 +63,11 @@ func WithSHA256(hexDigest string) Option {
 // WithEmbedded provides embedded shared library bytes (e.g. from //go:embed),
 // raw or gzip-compressed, extracted on demand to a SHA-256-keyed cache directory.
 func WithEmbedded(data []byte) Option {
-	return func(o *LoadOptions) { o.Embedded = data }
+	return func(o *LoadOptions) {
+		o.Embedded = data
+		o.Self = false
+		o.StaticLookup = 0
+	}
 }
 
 // WithCacheDir sets the directory used when extracting embedded library bytes.
@@ -70,11 +75,39 @@ func WithCacheDir(dir string) Option {
 	return func(o *LoadOptions) { o.CacheDir = dir }
 }
 
-// WithSelf resolves scarf symbols from the current process image (e.g. a
-// statically linked Rust staticlib on iOS or Android) instead of opening a
-// separate shared library file. Explicit Path or EnvVar overrides still win.
+// WithSelf resolves scarf symbols from the current process image via
+// dlopen(NULL) / GetModuleHandleW(0). Explicit Path or EnvVar overrides still win.
 func WithSelf() Option {
-	return func(o *LoadOptions) { o.Self = true }
+	return func(o *LoadOptions) {
+		o.Self = true
+		o.Embedded = nil
+		o.StaticLookup = 0
+	}
+}
+
+// WithStaticLookup resolves scarf symbols directly through a linked native
+// lookup function of C signature `uintptr_t fn(const uint8_t *name, size_t len)`.
+// Unlike dlopen(NULL), this keeps every exported symbol referenced against
+// Apple ld64 -dead_strip and ELF --gc-sections and works inside RTLD_LOCAL
+// Android JNI libraries. Explicit Path or EnvVar overrides still win.
+func WithStaticLookup(fnAddr uintptr) Option {
+	return func(o *LoadOptions) {
+		o.StaticLookup = fnAddr
+		o.Embedded = nil
+		o.Self = false
+	}
+}
+
+// WithSystemLib selects a system-installed or platform-packaged shared library
+// by stem name (e.g. Android jniLibs) and clears any previously registered
+// embedded or static defaults.
+func WithSystemLib(name string) Option {
+	return func(o *LoadOptions) {
+		o.Name = name
+		o.Embedded = nil
+		o.Self = false
+		o.StaticLookup = 0
+	}
 }
 
 // ApplyOptions applies opts onto base and returns the resulting LoadOptions.
@@ -89,6 +122,7 @@ func ApplyOptions(base LoadOptions, opts ...Option) LoadOptions {
 
 type Library struct {
 	handle        uintptr
+	staticLookup  uintptr
 	path          string
 	abiInfo       ABIInfo
 	podLayouts    []PodLayout
@@ -96,6 +130,18 @@ type Library struct {
 	symFuturePoll uintptr
 	symFutureDrop uintptr
 	closed        atomic.Bool
+}
+
+func lookupStaticSymbol(fnAddr uintptr, name string) (uintptr, error) {
+	if fnAddr == 0 || name == "" {
+		return 0, fmt.Errorf("symbol %q not found in static table", name)
+	}
+	sym := rt.GP2(fnAddr, Ptr(unsafe.Pointer(unsafe.StringData(name))), uintptr(len(name)))
+	runtime.KeepAlive(name)
+	if sym == 0 {
+		return 0, fmt.Errorf("symbol %q not found in static table", name)
+	}
+	return sym, nil
 }
 
 var (
@@ -153,17 +199,22 @@ func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHa
 	}
 
 	var (
-		path string
-		h    uintptr
-		err  error
+		path         string
+		h            uintptr
+		staticLookup uintptr
+		err          error
 	)
-	if explicitPath == "" && opts.Self {
+	switch {
+	case explicitPath == "" && opts.StaticLookup != 0:
+		path = "<static>"
+		staticLookup = opts.StaticLookup
+	case explicitPath == "" && opts.Self:
 		path = "<self>"
 		h, err = openSelfLib()
 		if err != nil {
 			return nil, fmt.Errorf("scarf: open current process image: %w", err)
 		}
-	} else {
+	default:
 		path, err = resolveLibraryPath(opts)
 		if err != nil {
 			// When no file path or embedded payload matched, fall back to the
@@ -195,10 +246,17 @@ func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHa
 		}
 	}
 
+	resolveSym := func(name string) (uintptr, error) {
+		if staticLookup != 0 {
+			return lookupStaticSymbol(staticLookup, name)
+		}
+		return lookupSymbol(h, name)
+	}
+
 	prefix := "__scarf_" + moduleName + "_"
 	reqSym := func(suffix string) (uintptr, error) {
 		name := prefix + suffix
-		sym, err := lookupSymbol(h, name)
+		sym, err := resolveSym(name)
 		if err != nil {
 			return 0, fmt.Errorf("scarf: lookup %s in %q: %w", name, path, err)
 		}
@@ -262,6 +320,7 @@ func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHa
 
 	lib := &Library{
 		handle:        h,
+		staticLookup:  staticLookup,
 		path:          path,
 		abiInfo:       info,
 		podLayouts:    layouts,
@@ -311,7 +370,15 @@ func (l *Library) Sym(name string) (uintptr, error) {
 		return 0, ErrClosedLibrary
 	}
 
-	sym, err := lookupSymbol(l.handle, name)
+	var (
+		sym uintptr
+		err error
+	)
+	if l.staticLookup != 0 {
+		sym, err = lookupStaticSymbol(l.staticLookup, name)
+	} else {
+		sym, err = lookupSymbol(l.handle, name)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("scarf: lookup symbol %q in %q: %w", name, l.path, err)
 	}
@@ -407,7 +474,15 @@ func resolveLibraryPath(opts LoadOptions) (string, error) {
 	check := func(candidate string) (string, bool) {
 		tried = append(tried, candidate)
 		info, err := os.Stat(candidate)
-		return candidate, err == nil && !info.IsDir()
+		if err != nil || info.IsDir() {
+			return candidate, false
+		}
+		// Always return an absolute path for filesystem matches so dlopen never
+		// treats a relative match (such as WithSearchDirs(".")) as a bare soname.
+		if abs, absErr := filepath.Abs(candidate); absErr == nil {
+			return abs, true
+		}
+		return candidate, true
 	}
 
 	for _, dir := range opts.SearchDirs {

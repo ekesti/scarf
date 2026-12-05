@@ -1,4 +1,4 @@
-//go:build linux && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64)
 
 package scarf
 
@@ -19,6 +19,11 @@ func TestExtractEmbeddedMemfd(t *testing.T) {
 	got, err := os.ReadFile(p1)
 	if err != nil || !bytes.Equal(got, raw) {
 		t.Fatalf("read memfd raw = (%q, %v), want %q", got, err, raw)
+	}
+	// Repeated extraction of identical payload must reuse the existing memfd path.
+	p1Again, err := extractEmbeddedMemfd(raw)
+	if err != nil || p1Again != p1 {
+		t.Fatalf("second extractEmbeddedMemfd(raw) = (%q, %v), want %q", p1Again, err, p1)
 	}
 
 	var gz bytes.Buffer
