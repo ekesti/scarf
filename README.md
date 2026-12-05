@@ -150,12 +150,12 @@ CGO_ENABLED=0 go build -tags scarf_noembed .
 
 `scarf` dispatches calls directly through [`c0`](https://github.com/ekesti/c0) assembly trampolines with pooled call frames and zero-copy slice/POD borrows, avoiding `cgo` scheduling overhead and heap allocations on hot paths.
 
-Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`):
+Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, reproducible via `just bench`):
 
-- **Scalar call**: ~`42 ns/op`, `0 B/op`, `0 allocs/op`
-- **Object method returning a POD struct**: ~`80 ns/op`, `0 B/op`, `0 allocs/op`
-- **Go callback invoked from Rust**: ~`281 ns/op`
-- **Real-world bindings** ([`zerocgo/resvg`](https://github.com/zerocgo/resvg), [`zerocgo/lyon`](https://github.com/zerocgo/lyon), [`zerocgo/image`](https://github.com/zerocgo/image), [`zerocgo/rodio`](https://github.com/zerocgo/rodio)): **95%–100% of native Rust speed** from ~`2 µs` workloads upward (e.g. `2.06 µs` vs `1.95 µs` native for rounded-rect tessellation; `47.8 µs` vs `45.8 µs` native for SVG icon rendering), with `0 allocs/op` on caller-buffer `*Into` APIs.
+- **Scalar call (`BenchmarkDemoAddF64ZeroAlloc`)**: ~`44 ns/op`, `0 B/op`, `0 allocs/op`
+- **Borrowed POD slice sum (`BenchmarkDemoSumPodZeroAlloc`)**: ~`369 ns/op`, `0 B/op`, `0 allocs/op`
+- **Go callback invoked from Rust (`BenchmarkDemoBorrowedCallback`)**: ~`304 ns/op`
+- **Real-world `zerocgo` bindings** (all `lto = "fat"` release `cdylib`s): `zerocgo/regex` reaches `1.53 GB/s` on 64 KB `FindAllInto` (**43.3x** faster than Go `regexp`, `0 B/op`), `zerocgo/rodio` decodes 5s stereo WAV at `17.7 GB/s` (**12.0x** vs stdlib, `0 B/op`), `zerocgo/image` encodes 1024x1024 PNG **6.2x** faster than stdlib `image/png`, and `zerocgo/resvg` / `zerocgo/lyon` render and tessellate into caller buffers with `0 allocs/op`.
 
 ### License
 
