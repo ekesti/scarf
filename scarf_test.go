@@ -8,6 +8,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -270,5 +272,40 @@ func TestCallManyArgsViaRtExec(t *testing.T) {
 	case <-wakeCh:
 	default:
 		t.Fatal("CallReenter(12 args) did not trigger wake channel")
+	}
+}
+
+func TestOpenMissingLibraryIncludesActionableHint(t *testing.T) {
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+
+	_, err := Open(LoadOptions{
+		Name:   "nonexistent_scarf_test_lib",
+		EnvVar: "SCARF_NONEXISTENT_TEST_LIB",
+	}, "nonexistent", 1, 0)
+	if err == nil {
+		t.Fatal("expected Open to fail for missing library")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		"no embedded binary for " + platform,
+		"use a release tag (vX.Y.Z)",
+		"SCARF_NONEXISTENT_TEST_LIB",
+		"scarf.WithPath",
+		"scarf bundle",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("missing %q in error: %s", want, msg)
+		}
+	}
+
+	// Explicit path failures should not claim an embedded binary is missing.
+	_, err = Open(LoadOptions{
+		Path: filepath.Join(t.TempDir(), PlatformLibFilename("nonexistent")),
+	}, "nonexistent", 1, 0)
+	if err == nil {
+		t.Fatal("expected Open to fail for missing explicit path")
+	}
+	if strings.Contains(err.Error(), "no embedded binary") {
+		t.Fatalf("unexpected embedded hint for explicit path error: %v", err)
 	}
 }

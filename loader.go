@@ -227,10 +227,13 @@ func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHa
 					h = sysHandle
 					err = nil
 				} else {
-					return nil, fmt.Errorf("%w (system loader %q: %v)", err, filename, sysErr)
+					return nil, fmt.Errorf("%w (system loader %q: %v); %s", err, filename, sysErr, missingLibraryHint(opts))
 				}
 			}
 			if err != nil {
+				if explicitPath == "" && opts.Name != "" && len(opts.Embedded) == 0 {
+					return nil, fmt.Errorf("%w; %s", err, missingLibraryHint(opts))
+				}
 				return nil, err
 			}
 		} else {
@@ -513,6 +516,20 @@ func resolveLibraryPath(opts LoadOptions) (string, error) {
 	}
 
 	return "", fmt.Errorf("scarf: library %q not found (tried: %s)", filename, strings.Join(tried, ", "))
+}
+
+func missingLibraryHint(opts LoadOptions) string {
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+	if opts.EnvVar != "" {
+		return fmt.Sprintf(
+			"no embedded binary for %s: use a release tag (vX.Y.Z), set %s or scarf.WithPath, or build one with `scarf bundle`",
+			platform, opts.EnvVar,
+		)
+	}
+	return fmt.Sprintf(
+		"no embedded binary for %s: use a release tag (vX.Y.Z), pass scarf.WithPath, or build one with `scarf bundle`",
+		platform,
+	)
 }
 
 func isGzipData(data []byte) bool {
