@@ -2,6 +2,7 @@ pub mod abi;
 pub mod callback;
 pub mod future;
 pub mod handle;
+pub mod static_runtime;
 pub mod wire;
 
 pub use self::abi::{

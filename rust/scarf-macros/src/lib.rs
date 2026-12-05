@@ -58,6 +58,14 @@ fn expand_bridge(item_mod: &mut ItemMod) -> syn::Result<TokenStream2> {
 
     let ffi_item: Item = syn::parse2(generate_ffi_module(&schema))?;
     items.push(ffi_item);
+    let keep_item: Item = syn::parse_quote! {
+        #[doc(hidden)]
+        #[inline(never)]
+        pub fn __scarf_keep_exports() -> usize {
+            __scarf_ffi::__SCARF_EXPORT_ANCHOR.as_ptr() as usize
+        }
+    };
+    items.push(keep_item);
 
     Ok(quote!(#item_mod))
 }
@@ -110,11 +118,16 @@ fn generate_ffi_module(schema: &Schema) -> TokenStream2 {
     let (pod_field_consts, pod_layout_entries): (Vec<_>, Vec<_>) =
         schema.pods.iter().map(gen_pod_layout).unzip();
 
+    let object_drop_idents: Vec<_> = schema
+        .objects
+        .iter()
+        .map(|o| format_ident!("{}", schema.object_drop_symbol(&o.name)))
+        .collect();
     let object_drops: Vec<_> = schema
         .objects
         .iter()
-        .map(|o| {
-            let drop_fn = format_ident!("{}", schema.object_drop_symbol(&o.name));
+        .zip(&object_drop_idents)
+        .map(|(o, drop_fn)| {
             let obj_ty = format_ident!("{}", o.name);
             quote! {
                 #[unsafe(no_mangle)]
@@ -125,6 +138,10 @@ fn generate_ffi_module(schema: &Schema) -> TokenStream2 {
         })
         .collect();
 
+    let fn_export_idents: Vec<_> = schema
+        .all_functions()
+        .map(|f| format_ident!("{}", schema.func_symbol(f)))
+        .collect();
     let fn_exports: Vec<_> = schema
         .all_functions()
         .map(|f| gen_func_export(schema, f))
@@ -155,6 +172,7 @@ fn generate_ffi_module(schema: &Schema) -> TokenStream2 {
 
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn #sym_abi_info(out: *mut ::scarf::__private::AbiInfo) {
+                ::core::hint::black_box(__SCARF_EXPORT_ANCHOR.as_ptr());
                 if !out.is_null() {
                     unsafe {
                         *out = ::scarf::__private::AbiInfo {
@@ -207,6 +225,22 @@ fn generate_ffi_module(schema: &Schema) -> TokenStream2 {
 
             #(#object_drops)*
             #(#fn_exports)*
+
+            #[repr(transparent)]
+            pub(super) struct __ScarfExportPtr(*const ());
+            unsafe impl Sync for __ScarfExportPtr {}
+
+            #[used]
+            pub(super) static __SCARF_EXPORT_ANCHOR: &[__ScarfExportPtr] = &[
+                __ScarfExportPtr(#sym_abi_info as *const ()),
+                __ScarfExportPtr(#sym_pod_layout as *const ()),
+                __ScarfExportPtr(#sym_free as *const ()),
+                __ScarfExportPtr(#sym_set_trampoline as *const ()),
+                __ScarfExportPtr(#sym_future_poll as *const ()),
+                __ScarfExportPtr(#sym_future_drop as *const ()),
+                #(__ScarfExportPtr(#object_drop_idents as *const ()),)*
+                #(__ScarfExportPtr(#fn_export_idents as *const ()),)*
+            ];
         }
     }
 }
