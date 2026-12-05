@@ -1,10 +1,10 @@
 package scarf
 
 import (
+	"runtime"
 	"sync"
 	"unsafe"
 
-	"github.com/ebitengine/purego"
 	"github.com/ekesti/c0/rt"
 )
 
@@ -55,6 +55,55 @@ func ReleaseFrame(f *CallFrame) {
 	framePool.Put(f)
 }
 
+func gpArgRegCount() int {
+	if runtime.GOARCH == "arm64" {
+		return 8
+	}
+	if runtime.GOOS == "windows" {
+		return 4
+	}
+	return 6
+}
+
+func callMany(fn uintptr, args []uintptr) uintptr {
+	nReg := gpArgRegCount()
+	f := rt.Frame{Fn: fn}
+	copy(f.GP[:nReg], args)
+	stackArgs := args[nReg:]
+	f.Stack = unsafe.Pointer(&stackArgs[0])
+	f.StackSz = uintptr(len(stackArgs)) * unsafe.Sizeof(uintptr(0))
+	f.Exec()
+	runtime.KeepAlive(args)
+	return f.GR[0]
+}
+
+func callManyReenter(fn uintptr, args []uintptr) uintptr {
+	nReg := gpArgRegCount()
+	stackArgs := args[nReg:]
+	stackBytes := uintptr(len(stackArgs)) * unsafe.Sizeof(uintptr(0))
+
+	hf := rt.Acquire()
+	var bp unsafe.Pointer
+	if int(stackBytes) <= len(hf.Buf) {
+		bp = unsafe.Pointer(&hf.Buf[0])
+	} else {
+		buf := make([]byte, stackBytes)
+		bp = unsafe.Pointer(&buf[0])
+		hf.Pins[0] = bp
+	}
+	rt.Copy(bp, 0, unsafe.Pointer(&stackArgs[0]), 0, stackBytes)
+	hf.Frame = rt.Frame{
+		Fn:      fn,
+		Stack:   bp,
+		StackSz: stackBytes,
+	}
+	copy(hf.GP[:nReg], args)
+	hf.Exec()
+	ret := hf.GR[0]
+	rt.Release(hf)
+	return ret
+}
+
 // Call invokes fn with args on a stack-allocated c0/rt frame (fast path for
 // non-reentrant calls that cannot synchronously call back into Go).
 func Call(fn uintptr, args []uintptr) uintptr {
@@ -82,8 +131,7 @@ func Call(fn uintptr, args []uintptr) uintptr {
 	case 10:
 		return rt.GP10(fn, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9])
 	default:
-		r1, _, _ := purego.SyscallN(fn, args...)
-		return r1
+		return callMany(fn, args)
 	}
 }
 
@@ -114,8 +162,7 @@ func CallReenter(fn uintptr, args []uintptr) uintptr {
 	case 10:
 		return rt.ReenterGP10(fn, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9])
 	default:
-		r1, _, _ := purego.SyscallN(fn, args...)
-		return r1
+		return callManyReenter(fn, args)
 	}
 }
 

@@ -205,3 +205,43 @@ func TestExtractEmbeddedGzip(t *testing.T) {
 		t.Fatal("expected error for corrupt gzip data")
 	}
 }
+
+func TestWithSelfAndOpenSelfLib(t *testing.T) {
+	opts := ApplyOptions(LoadOptions{Name: "demo"}, WithSelf())
+	if !opts.Self {
+		t.Fatal("WithSelf did not set LoadOptions.Self")
+	}
+	if _, err := openSelfLib(); err != nil {
+		t.Fatalf("openSelfLib: %v", err)
+	}
+	// Missing module symbols in current process should report a lookup error on "<self>".
+	if _, err := Open(opts, "nonexistent_self_module", 1, 0); err == nil {
+		t.Fatal("expected Open with WithSelf() on nonexistent module to fail")
+	}
+}
+
+func TestCallManyArgsViaRtExec(t *testing.T) {
+	wakeCh := make(chan struct{}, 2)
+	id := registerWakeChan(wakeCh)
+	defer unregisterWakeChan(id)
+
+	// 12 args (>10) exercises callMany and callManyReenter through c0/rt.Frame.Exec().
+	args := []uintptr{uintptr(id), cbMethodWake, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+	if status := Call(GlobalTrampolineAddr(), args); status != cbStatusOK {
+		t.Fatalf("Call(12 args) status = %d, want %d", status, cbStatusOK)
+	}
+	select {
+	case <-wakeCh:
+	default:
+		t.Fatal("Call(12 args) did not trigger wake channel")
+	}
+
+	if status := CallReenter(GlobalTrampolineAddr(), args); status != cbStatusOK {
+		t.Fatalf("CallReenter(12 args) status = %d, want %d", status, cbStatusOK)
+	}
+	select {
+	case <-wakeCh:
+	default:
+		t.Fatal("CallReenter(12 args) did not trigger wake channel")
+	}
+}

@@ -85,3 +85,14 @@ jobs:
           CGO_ENABLED: "0"
           SCARF_TEST_LIB: ${{ github.workspace }}${{ matrix.sep }}${{ matrix.lib }}
         run: go test -v -count=1 ./...
+
+      - name: Run cgo loader & mobile cross-compile checks
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        env:
+          SCARF_TEST_LIB: ${{ github.workspace }}/${{ matrix.lib }}
+        run: |
+          CGO_ENABLED=1 go test -v -count=1 ./...
+          for target in android/arm64 android/amd64 ios/arm64 ios/amd64; do
+            CGO_ENABLED=0 GOOS=${target%/*} GOARCH=${target#*/} go build ./...
+          done

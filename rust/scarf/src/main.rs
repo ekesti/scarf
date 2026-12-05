@@ -3,9 +3,31 @@
 use std::path::PathBuf;
 use std::process;
 
-use clap::{Args, Parser, Subcommand};
-use scarf::codegen::bundle::{BundleOptions, bundle};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use scarf::codegen::bundle::{BundleMode, BundleOptions, bundle};
 use scarf::codegen::{DEFAULT_RUNTIME_IMPORT, GenerateOptions, generate};
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliBundleMode {
+    /// Build a cdylib and embed it via //go:embed (desktop default).
+    Embed,
+    /// Build a staticlib (.a) linked via #cgo LDFLAGS and loaded with
+    /// scarf.WithSelf() (iOS default).
+    Static,
+    /// Build an unembedded cdylib for platform packaging (e.g. Android jniLibs)
+    /// loaded by name (Android default).
+    System,
+}
+
+impl From<CliBundleMode> for BundleMode {
+    fn from(m: CliBundleMode) -> Self {
+        match m {
+            CliBundleMode::Embed => Self::Embed,
+            CliBundleMode::Static => Self::Static,
+            CliBundleMode::System => Self::System,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -87,6 +109,10 @@ struct BundleArgs {
     /// Target GOARCH for build tag (inferred from --target or host).
     #[arg(long)]
     goarch: Option<String>,
+    /// Packaging mode (defaults to static on iOS, system on Android, embed
+    /// elsewhere).
+    #[arg(long, value_enum)]
+    mode: Option<CliBundleMode>,
     /// Relative directory under --out for the staged bundle library.
     #[arg(long, default_value = "scarf_bundle_libs")]
     embed_dir: String,
@@ -150,6 +176,7 @@ fn run_bundle(args: BundleArgs) -> Result<(), String> {
         target: args.target,
         goos: args.goos,
         goarch: args.goarch,
+        mode: args.mode.map(Into::into),
         embed_dir: args.embed_dir,
         embed_gzip: !args.no_gzip,
         build_std: args.build_std,

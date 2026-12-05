@@ -19,7 +19,7 @@ import (
 	"github.com/ekesti/c0/rt"
 )
 
-// LoadOptions configures how a Rust cdylib is located, verified, and loaded.
+// LoadOptions configures how a Rust library is located, verified, and loaded.
 type LoadOptions struct {
 	Path           string
 	Name           string
@@ -28,6 +28,7 @@ type LoadOptions struct {
 	ExpectedSHA256 string
 	Embedded       []byte
 	CacheDir       string
+	Self           bool
 }
 
 // Option configures a LoadOptions value passed to Open or Init.
@@ -69,6 +70,13 @@ func WithCacheDir(dir string) Option {
 	return func(o *LoadOptions) { o.CacheDir = dir }
 }
 
+// WithSelf resolves scarf symbols from the current process image (e.g. a
+// statically linked Rust staticlib on iOS or Android) instead of opening a
+// separate shared library file. Explicit Path or EnvVar overrides still win.
+func WithSelf() Option {
+	return func(o *LoadOptions) { o.Self = true }
+}
+
 // ApplyOptions applies opts onto base and returns the resulting LoadOptions.
 func ApplyOptions(base LoadOptions, opts ...Option) LoadOptions {
 	for _, opt := range opts {
@@ -102,11 +110,13 @@ var (
 // executable pages as soon as the loader refcount hits zero).
 func openOrReuseSharedLib(path string) (uintptr, error) {
 	key := path
-	if abs, err := filepath.Abs(path); err == nil {
-		key = abs
-	}
-	if realPath, err := filepath.EvalSymlinks(key); err == nil {
-		key = realPath
+	if filepath.IsAbs(path) || strings.ContainsAny(path, "/\\") {
+		if abs, err := filepath.Abs(path); err == nil {
+			key = abs
+		}
+		if realPath, err := filepath.EvalSymlinks(key); err == nil {
+			key = realPath
+		}
 	}
 	if runtime.GOOS == "windows" {
 		key = strings.ToLower(key)
@@ -127,7 +137,7 @@ func openOrReuseSharedLib(path string) (uintptr, error) {
 
 func PlatformLibFilename(stem string) string {
 	switch runtime.GOOS {
-	case "darwin":
+	case "darwin", "ios":
 		return "lib" + stem + ".dylib"
 	case "windows":
 		return stem + ".dll"
@@ -137,19 +147,52 @@ func PlatformLibFilename(stem string) string {
 }
 
 func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHash uint64) (*Library, error) {
-	path, err := resolveLibraryPath(opts)
-	if err != nil {
-		return nil, err
-	}
-	if opts.ExpectedSHA256 != "" {
-		if err := verifyFileSHA256(path, opts.ExpectedSHA256); err != nil {
-			return nil, err
-		}
+	explicitPath := opts.Path
+	if explicitPath == "" && opts.EnvVar != "" {
+		explicitPath = os.Getenv(opts.EnvVar)
 	}
 
-	h, err := openOrReuseSharedLib(path)
-	if err != nil {
-		return nil, fmt.Errorf("scarf: open %q: %w", path, err)
+	var (
+		path string
+		h    uintptr
+		err  error
+	)
+	if explicitPath == "" && opts.Self {
+		path = "<self>"
+		h, err = openSelfLib()
+		if err != nil {
+			return nil, fmt.Errorf("scarf: open current process image: %w", err)
+		}
+	} else {
+		path, err = resolveLibraryPath(opts)
+		if err != nil {
+			// When no file path or embedded payload matched, fall back to the
+			// platform dynamic linker with the bare library filename (required
+			// on Android where jniLibs are resolved by Bionic via dlopen("libX.so")).
+			if explicitPath == "" && opts.Name != "" && len(opts.Embedded) == 0 && opts.ExpectedSHA256 == "" {
+				filename := PlatformLibFilename(opts.Name)
+				if sysHandle, sysErr := openOrReuseSharedLib(filename); sysErr == nil {
+					path = filename
+					h = sysHandle
+					err = nil
+				} else {
+					return nil, fmt.Errorf("%w (system loader %q: %v)", err, filename, sysErr)
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			if opts.ExpectedSHA256 != "" {
+				if err := verifyFileSHA256(path, opts.ExpectedSHA256); err != nil {
+					return nil, err
+				}
+			}
+			h, err = openOrReuseSharedLib(path)
+			if err != nil {
+				return nil, fmt.Errorf("scarf: open %q: %w", path, err)
+			}
+		}
 	}
 
 	prefix := "__scarf_" + moduleName + "_"
@@ -378,8 +421,13 @@ func resolveLibraryPath(opts LoadOptions) (string, error) {
 		if p, ok := check(filepath.Join(exeDir, filename)); ok {
 			return p, nil
 		}
-		if runtime.GOOS == "darwin" {
+		switch runtime.GOOS {
+		case "darwin":
 			if p, ok := check(filepath.Join(exeDir, "..", "Frameworks", filename)); ok {
+				return p, nil
+			}
+		case "ios":
+			if p, ok := check(filepath.Join(exeDir, "Frameworks", filename)); ok {
 				return p, nil
 			}
 		}
