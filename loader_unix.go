@@ -1,4 +1,4 @@
-//go:build linux || darwin || freebsd || netbsd
+//go:build (linux && !scarf_static) || darwin || freebsd || netbsd
 
 package scarf
 

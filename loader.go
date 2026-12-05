@@ -15,8 +15,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
-
-	"github.com/ekesti/c0/rt"
 )
 
 // LoadOptions configures how a Rust cdylib is located, verified, and loaded.
@@ -137,19 +135,43 @@ func PlatformLibFilename(stem string) string {
 }
 
 func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHash uint64) (*Library, error) {
-	path, err := resolveLibraryPath(opts)
+	path, fromEmbedded, err := resolveLibraryPathOrEmbedded(opts)
 	if err != nil {
 		return nil, err
 	}
-	if opts.ExpectedSHA256 != "" {
-		if err := verifyFileSHA256(path, opts.ExpectedSHA256); err != nil {
+
+	var h uintptr
+	if fromEmbedded {
+		var handled bool
+		h, path, handled, err = tryOpenEmbeddedInMemory(opts.Embedded, opts.ExpectedSHA256)
+		if err != nil {
 			return nil, err
 		}
-	}
-
-	h, err := openOrReuseSharedLib(path)
-	if err != nil {
-		return nil, fmt.Errorf("scarf: open %q: %w", path, err)
+		if !handled {
+			path, err = extractEmbeddedLib(opts.Embedded, opts.CacheDir)
+			if err != nil {
+				return nil, err
+			}
+			if opts.ExpectedSHA256 != "" {
+				if err := verifyFileSHA256(path, opts.ExpectedSHA256); err != nil {
+					return nil, err
+				}
+			}
+			h, err = openOrReuseSharedLib(path)
+			if err != nil {
+				return nil, fmt.Errorf("scarf: open %q: %w", path, err)
+			}
+		}
+	} else {
+		if opts.ExpectedSHA256 != "" {
+			if err := verifyFileSHA256(path, opts.ExpectedSHA256); err != nil {
+				return nil, err
+			}
+		}
+		h, err = openOrReuseSharedLib(path)
+		if err != nil {
+			return nil, fmt.Errorf("scarf: open %q: %w", path, err)
+		}
 	}
 
 	prefix := "__scarf_" + moduleName + "_"
@@ -188,7 +210,7 @@ func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHa
 	}
 
 	var info ABIInfo
-	rt.GP1(symInfo, Ptr(unsafe.Pointer(&info)))
+	call1(symInfo, Ptr(unsafe.Pointer(&info)))
 	runtime.KeepAlive(&info)
 
 	if info.ProtocolVersion != wantProtocol {
@@ -204,12 +226,12 @@ func Open(opts LoadOptions, moduleName string, wantProtocol uint32, wantSchemaHa
 		)
 	}
 
-	rt.GP1(symSetTramp, GlobalTrampolineAddr())
+	call1(symSetTramp, trampolineAddrForLib(h))
 
 	layouts := make([]PodLayout, 0, info.PodCount)
 	for i := range info.PodCount {
 		var raw rawPodLayout
-		ok := rt.GP2(symPod, uintptr(i), Ptr(unsafe.Pointer(&raw)))
+		ok := call2(symPod, uintptr(i), Ptr(unsafe.Pointer(&raw)))
 		runtime.KeepAlive(&raw)
 		if ok == 0 {
 			break
@@ -279,7 +301,7 @@ func (l *Library) FreeBuf(buf Buf) {
 	if buf.Ptr == 0 || buf.Cap == 0 {
 		return
 	}
-	rt.GP3(l.symFree, buf.Ptr, buf.Len, buf.Cap)
+	call3(l.symFree, buf.Ptr, buf.Len, buf.Cap)
 }
 
 func (l *Library) TakePanic(buf Buf) *PanicError {
@@ -312,13 +334,13 @@ func (l *Library) AwaitFuture(ctx context.Context, futHandle uint64) (uintptr, B
 	defer unregisterWakeChan(wakeCBID)
 	defer func() {
 		if futHandle != 0 {
-			rt.ReenterGP1(l.symFutureDrop, uintptr(futHandle))
+			callReenter1(l.symFutureDrop, uintptr(futHandle))
 		}
 	}()
 
 	for {
 		frame := AcquireFrame()
-		status := rt.ReenterGP3(
+		status := callReenter3(
 			l.symFuturePoll,
 			uintptr(futHandle),
 			uintptr(wakeCBID),
@@ -347,16 +369,30 @@ func (l *Library) Close() error {
 }
 
 func resolveLibraryPath(opts LoadOptions) (string, error) {
+	path, fromEmbedded, err := resolveLibraryPathOrEmbedded(opts)
+	if err != nil {
+		return "", err
+	}
+	if fromEmbedded {
+		return extractEmbeddedLib(opts.Embedded, opts.CacheDir)
+	}
+	return path, nil
+}
+
+func resolveLibraryPathOrEmbedded(opts LoadOptions) (string, bool, error) {
 	if opts.Path != "" {
-		return opts.Path, nil
+		return opts.Path, false, nil
 	}
 	if opts.EnvVar != "" {
 		if v := os.Getenv(opts.EnvVar); v != "" {
-			return v, nil
+			return v, false, nil
 		}
 	}
 	if opts.Name == "" {
-		return "", fmt.Errorf("scarf: either LoadOptions.Path or LoadOptions.Name must be set")
+		if len(opts.Embedded) > 0 {
+			return "", true, nil
+		}
+		return "", false, fmt.Errorf("scarf: either LoadOptions.Path or LoadOptions.Name must be set")
 	}
 	filename := PlatformLibFilename(opts.Name)
 	var tried []string
@@ -369,27 +405,27 @@ func resolveLibraryPath(opts LoadOptions) (string, error) {
 
 	for _, dir := range opts.SearchDirs {
 		if p, ok := check(filepath.Join(dir, filename)); ok {
-			return p, nil
+			return p, false, nil
 		}
 	}
 
 	if exe, err := os.Executable(); err == nil {
 		exeDir := filepath.Dir(exe)
 		if p, ok := check(filepath.Join(exeDir, filename)); ok {
-			return p, nil
+			return p, false, nil
 		}
 		if runtime.GOOS == "darwin" {
 			if p, ok := check(filepath.Join(exeDir, "..", "Frameworks", filename)); ok {
-				return p, nil
+				return p, false, nil
 			}
 		}
 	}
 
 	if len(opts.Embedded) > 0 {
-		return extractEmbeddedLib(opts.Embedded, opts.CacheDir)
+		return "", true, nil
 	}
 
-	return "", fmt.Errorf("scarf: library %q not found (tried: %s)", filename, strings.Join(tried, ", "))
+	return "", false, fmt.Errorf("scarf: library %q not found (tried: %s)", filename, strings.Join(tried, ", "))
 }
 
 func isGzipData(data []byte) bool {

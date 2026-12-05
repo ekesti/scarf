@@ -5,8 +5,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
-
-	"github.com/ekesti/c0/rt"
 )
 
 type ownedBytesState struct {
@@ -29,7 +27,7 @@ func (s *ownedBytesState) release() {
 	s.symFree = 0
 	s.mu.Unlock()
 	if symFree != 0 && buf.Ptr != 0 && buf.Cap != 0 {
-		rt.GP3(symFree, buf.Ptr, buf.Len, buf.Cap)
+		call3(symFree, buf.Ptr, buf.Len, buf.Cap)
 	}
 }
 
@@ -106,7 +104,7 @@ func (s *handleState) finalize() {
 	symDrop := s.symDrop
 	s.raw = 0
 	if raw != 0 && symDrop != 0 {
-		rt.ReenterGP1(symDrop, uintptr(raw))
+		callReenter1(symDrop, uintptr(raw))
 	}
 }
 

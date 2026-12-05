@@ -47,12 +47,6 @@ var (
 	drainBufs  sync.Map // uintptr -> drainEntry
 )
 
-// GlobalTrampolineAddr returns the single process-wide C callback address
-// shared across all scarf libraries, callbacks, and Rust Future wakers.
-func GlobalTrampolineAddr() uintptr {
-	return scarfTrampolineCBAddr()
-}
-
 func RegisterCallback(handler CallbackHandler) uint64 {
 	id := cbIDGen.Add(1)
 	cbHandlers.Store(id, handler)
