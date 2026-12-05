@@ -198,5 +198,12 @@ fn run_bundle(args: BundleArgs) -> Result<(), String> {
         res.raw_bytes as f64 / 1_048_576.0,
         res.staged_bytes as f64 / 1_048_576.0,
     );
+    if res.mode == BundleMode::Static {
+        eprintln!(
+            "scarf bundle (static): staged archive at {} (native LDFLAGS: {})",
+            res.staged_path.display(),
+            res.native_ldflags.join(" "),
+        );
+    }
     Ok(())
 }

@@ -136,6 +136,34 @@ fn generate_ffi_module(schema: &Schema) -> TokenStream2 {
     let sym_set_trampoline = format_ident!("{}", schema.runtime_symbol("set_trampoline"));
     let sym_future_poll = format_ident!("{}", schema.runtime_symbol("future_poll"));
     let sym_future_drop = format_ident!("{}", schema.runtime_symbol("future_drop"));
+    let sym_lookup = format_ident!("{}", schema.runtime_symbol("lookup"));
+
+    let mut lookup_arms: Vec<TokenStream2> = Vec::new();
+    for suffix in [
+        "abi_info",
+        "pod_layout",
+        "free",
+        "set_trampoline",
+        "future_poll",
+        "future_drop",
+    ] {
+        let name = schema.runtime_symbol(suffix);
+        let name_bytes = syn::LitByteStr::new(name.as_bytes(), proc_macro2::Span::call_site());
+        let ident = format_ident!("{name}");
+        lookup_arms.push(quote!(#name_bytes => #ident as *const () as usize,));
+    }
+    for o in &schema.objects {
+        let name = schema.object_drop_symbol(&o.name);
+        let name_bytes = syn::LitByteStr::new(name.as_bytes(), proc_macro2::Span::call_site());
+        let ident = format_ident!("{name}");
+        lookup_arms.push(quote!(#name_bytes => #ident as *const () as usize,));
+    }
+    for f in schema.all_functions() {
+        let name = schema.func_symbol(f);
+        let name_bytes = syn::LitByteStr::new(name.as_bytes(), proc_macro2::Span::call_site());
+        let ident = format_ident!("{name}");
+        lookup_arms.push(quote!(#name_bytes => #ident as *const () as usize,));
+    }
 
     quote! {
         #[doc(hidden)]
@@ -203,6 +231,18 @@ fn generate_ffi_module(schema: &Schema) -> TokenStream2 {
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn #sym_future_drop(handle: usize) {
                 unsafe { ::scarf::__private::future::drop_future_handle(handle) };
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn #sym_lookup(name_ptr: *const u8, name_len: usize) -> usize {
+                if name_ptr.is_null() {
+                    return 0;
+                }
+                let name = unsafe { ::core::slice::from_raw_parts(name_ptr, name_len) };
+                match name {
+                    #(#lookup_arms)*
+                    _ => 0,
+                }
             }
 
             #(#object_drops)*
