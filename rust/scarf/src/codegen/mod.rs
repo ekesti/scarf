@@ -5,7 +5,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-pub const DEFAULT_RUNTIME_IMPORT: &str = "github.com/ekesti/scarf/runtime";
+pub const DEFAULT_RUNTIME_IMPORT: &str = "github.com/ekesti/scarf";
+
+pub(crate) fn format_runtime_import(runtime_import: &str) -> String {
+    if runtime_import == "scarf" || runtime_import.ends_with("/scarf") {
+        format!("{runtime_import:?}")
+    } else {
+        format!("scarf {runtime_import:?}")
+    }
+}
 
 /// Configuration for generating Go bindings from a `#[scarf::bridge]` Rust
 /// file.
@@ -24,7 +32,7 @@ pub struct GenerateOptions {
     /// bytes via `SetDefaultOptions(scarf.WithEmbedded(...))`.
     pub embed_dir: Option<String>,
     /// When true (with `embed_dir`), embed gzip-compressed `<lib>.gz` files
-    /// instead of raw binaries; `scarf/runtime` decompresses them on demand.
+    /// instead of raw binaries; `scarf` decompresses them on demand.
     pub embed_gzip: bool,
     pub runtime_import: String,
     pub gofmt: bool,
@@ -147,7 +155,7 @@ mod tests {
             "math",
             "math",
             "mylib",
-            "github.com/ekesti/scarf/runtime",
+            "github.com/ekesti/scarf",
             "libs",
             "linux",
             "amd64",
@@ -161,7 +169,7 @@ mod tests {
             "math",
             "math",
             "mylib",
-            "github.com/ekesti/scarf/runtime",
+            "github.com/ekesti/scarf",
             "libs",
             "linux",
             "amd64",
@@ -174,7 +182,7 @@ mod tests {
             "math",
             "math",
             "mylib",
-            "github.com/ekesti/scarf/runtime",
+            "github.com/ekesti/scarf",
             "libs",
             "darwin",
             "arm64",
@@ -186,7 +194,7 @@ mod tests {
             "math",
             "math",
             "mylib",
-            "github.com/ekesti/scarf/runtime",
+            "github.com/ekesti/scarf",
             "libs",
             "windows",
             "amd64",

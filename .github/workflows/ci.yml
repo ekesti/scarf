@@ -34,7 +34,7 @@ jobs:
       cache: false
       cgo-enabled: "0"
       gofumpt-version: v0.12.0
-      test-command: go test -count=1 ./runtime
+      test-command: go test -count=1 .
 
   bridge:
     name: Bridge (${{ matrix.os }})

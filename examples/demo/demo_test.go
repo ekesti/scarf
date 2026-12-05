@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	scarf "github.com/ekesti/scarf/runtime"
+	"github.com/ekesti/scarf"
 )
 
 func demoLibPath(t testing.TB) string {

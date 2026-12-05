@@ -12,7 +12,7 @@ gen-check:
 # Format Rust, Go, TOML, and Nix sources
 fmt:
     cargo fmt --all
-    gofumpt -w runtime examples
+    gofumpt -w *.go examples
     tombi format --offline Cargo.toml rust/*/Cargo.toml rust/examples/*/Cargo.toml release-plz.toml rust-toolchain.toml rustfmt.toml clippy.toml
     treefmt --no-cache devenv.nix
 

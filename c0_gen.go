@@ -2,11 +2,12 @@
 
 //go:build (linux || darwin) && (amd64 || arm64)
 
-package runtime
+package scarf
 
 import (
-	_ "github.com/ebitengine/purego"
 	"structs"
+
+	_ "github.com/ebitengine/purego"
 )
 
 type _c0_cbframe_scarfTrampolineCB struct {
@@ -25,7 +26,9 @@ func _c0_cb_scarfTrampolineCB_wrap(f *_c0_cbframe_scarfTrampolineCB) {
 	f.ret = dispatchTrampoline(f.a0, f.a1, f.a2, f.a3, f.a4, f.a5, f.a6)
 }
 
-var _c0_cb_scarfTrampolineCB_call = _c0_cb_scarfTrampolineCB_wrap
-var _c0_cb_scarfTrampolineCB_abi0 uintptr
+var (
+	_c0_cb_scarfTrampolineCB_call = _c0_cb_scarfTrampolineCB_wrap
+	_c0_cb_scarfTrampolineCB_abi0 uintptr
+)
 
 func scarfTrampolineCBAddr() uintptr { return _c0_cb_scarfTrampolineCB_abi0 }

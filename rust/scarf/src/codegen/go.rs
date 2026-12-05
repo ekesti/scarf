@@ -99,7 +99,7 @@ pub fn generate_bindings(
             ln!(out, "\t{imp:?}");
         }
     }
-    ln!(out, "\n\tscarf {runtime_import:?}");
+    ln!(out, "\n\t{}", super::format_runtime_import(runtime_import));
     ln!(out, ")\n");
 
     let env_var = default_env_var(lib_name);
@@ -175,7 +175,7 @@ pub fn generate_abi_test(
     if !schema.pods.is_empty() {
         ln!(out, "\t\"unsafe\"");
     }
-    ln!(out, "\n\tscarf {runtime_import:?}");
+    ln!(out, "\n\t{}", super::format_runtime_import(runtime_import));
     ln!(out, ")\n");
 
     ln!(out, "func TestGeneratedABIContract(t *testing.T) {{");
@@ -311,7 +311,7 @@ pub fn generate_embed_file(
     ln!(out, "package {pkg}\n");
     ln!(out, "import (");
     ln!(out, "\t_ \"embed\"");
-    ln!(out, "\n\tscarf {runtime_import:?}");
+    ln!(out, "\n\t{}", super::format_runtime_import(runtime_import));
     ln!(out, ")\n");
     ln!(out, "//go:embed {embed_path}");
     ln!(out, "var embeddedLib []byte\n");

@@ -1,6 +1,6 @@
 //go:build linux || darwin || freebsd || netbsd
 
-package runtime
+package scarf
 
 import "github.com/ebitengine/purego"
 

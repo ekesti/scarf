@@ -7,7 +7,7 @@ import (
 	"testing"
 	"unsafe"
 
-	scarf "github.com/ekesti/scarf/runtime"
+	"github.com/ekesti/scarf"
 )
 
 func TestGeneratedABIContract(t *testing.T) {

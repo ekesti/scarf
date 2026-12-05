@@ -112,24 +112,24 @@ See [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](
 | `bool`, `i8..i64`, `u8..u64`, `isize`, `usize`, `f32`, `f64` | Matching primitives | Passed directly by value |
 | `&str`, `&[u8]`, `&mut [u8]` | `string`, `[]byte` | Zero-copy borrow for the duration of the call |
 | `#[scarf(pod)] struct`, `&[Pod]`, `&mut [Pod]` | `struct` (`structs.HostLayout`), `[]Pod` | Verified size, alignment, and field offsets |
-| `scarf::OwnedBytes` | `*runtime.OwnedBytes` | Zero-copy Rust-owned buffer; release with `Close()` |
+| `scarf::OwnedBytes` | `*scarf.OwnedBytes` | Zero-copy Rust-owned buffer; release with `Close()` |
 | `String`, `Vec<T>`, `Option<T>` | `string`, `[]T`, `*T` | Value-copied across the boundary |
 | `#[scarf(record)] struct` | `struct` | Arbitrary nested value types |
 | `#[scarf(export)] enum` | Sealed interface + variant structs | Unit, tuple, and struct variants; implements `error` in `Result` |
 | `#[scarf(object)] struct` | `*Object` with `Close()` | Backed by `Arc<T>`; safe for concurrent calls |
 | `#[scarf(callback)] trait` | `interface` | Borrowed (`&dyn`) or owned (`Box<dyn>`); supports `Result<T, E>` returns |
-| `Result<T, E>` | `(T, error)` | Rust panics return `*runtime.PanicError` |
+| `Result<T, E>` | `(T, error)` | Rust panics return `*scarf.PanicError` |
 | `#[scarf(export)] async fn` | `(ctx context.Context, ...) (T, error)` | Bridges any Rust `Future` via `Waker`; canceling `ctx` drops the `Future` (optional `tokio` feature enters a Tokio reactor) |
 
 #### Library Loading
 
 Package-level functions load the default `*Library` lazily on first call. Call `Init(opts...)` at startup to handle load errors explicitly, or `Open(opts...)` to manage separate instances.
 
-Resolution order: `runtime.WithPath` -> environment variable (`DefaultEnvVar`, e.g. `SCARF_MYLIB_LIB`, or `runtime.WithEnvVar`) -> `runtime.WithSearchDirs` -> executable directory (and macOS `../Frameworks`) -> `runtime.WithEmbedded` extracted to a SHA-256-keyed cache. Pass `runtime.WithSHA256` to verify the file digest before loading.
+Resolution order: `scarf.WithPath` -> environment variable (`DefaultEnvVar`, e.g. `SCARF_MYLIB_LIB`, or `scarf.WithEnvVar`) -> `scarf.WithSearchDirs` -> executable directory (and macOS `../Frameworks`) -> `scarf.WithEmbedded` extracted to a SHA-256-keyed cache. Pass `scarf.WithSHA256` to verify the file digest before loading.
 
 #### Embedding & Packaging
 
-Pass `--embed-dir <rel_dir>` (or `GenerateOptions.embed_dir`) to emit 6 build-tagged `<pkg>_embed_<os>_<arch>.go` files that embed `<rel_dir>/<os>_<arch>/<lib>` and register it via `SetDefaultOptions`. Add `--embed-gzip` (`GenerateOptions.embed_gzip`) to embed gzip-compressed `<lib>.gz` files instead; `runtime.WithEmbedded` auto-detects gzip bytes and decompresses them on demand to the SHA-256-keyed cache:
+Pass `--embed-dir <rel_dir>` (or `GenerateOptions.embed_dir`) to emit 6 build-tagged `<pkg>_embed_<os>_<arch>.go` files that embed `<rel_dir>/<os>_<arch>/<lib>` and register it via `SetDefaultOptions`. Add `--embed-gzip` (`GenerateOptions.embed_gzip`) to embed gzip-compressed `<lib>.gz` files instead; `scarf.WithEmbedded` auto-detects gzip bytes and decompresses them on demand to the SHA-256-keyed cache:
 
 ```sh
 scarf gen --input src/lib.rs --out ../go/math --pkg math --lib mylib --embed-dir libs --embed-gzip

@@ -46,7 +46,7 @@ pub struct BundleOptions {
     pub goarch: Option<String>,
     /// Relative directory under `out_dir` where the staged library is written.
     pub embed_dir: String,
-    /// Compress the staged library with gzip-9 (`scarf/runtime` decompresses on
+    /// Compress the staged library with gzip-9 (`scarf` decompresses on
     /// demand).
     pub embed_gzip: bool,
     /// Pass `-Z build-std=std,panic_unwind -Z
@@ -579,7 +579,7 @@ pub fn generate_bundle_go(
     let _ = writeln!(out, "package {pkg_name}\n");
     let _ = writeln!(out, "import (");
     let _ = writeln!(out, "\t_ \"embed\"\n");
-    let _ = writeln!(out, "\tscarf {runtime_import:?}");
+    let _ = writeln!(out, "\t{}", super::format_runtime_import(runtime_import));
     for (idx, pkg) in packages.iter().enumerate() {
         let _ = writeln!(out, "\tscarfpkg{idx} {:?}", pkg.import_path);
     }

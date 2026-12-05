@@ -50,8 +50,7 @@ struct GenArgs {
     /// (<os>_<arch>/<lib>).
     #[arg(long)]
     embed_dir: Option<String>,
-    /// Embed gzip-compressed <lib>.gz files (decompressed on demand by
-    /// scarf/runtime).
+    /// Embed gzip-compressed <lib>.gz files (decompressed on demand by scarf).
     #[arg(long)]
     embed_gzip: bool,
     /// Go import path for the scarf runtime package.
