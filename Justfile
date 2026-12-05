@@ -22,7 +22,10 @@ lint:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo check -p scarf --no-default-features
     CGO_ENABLED=0 go vet ./...
+    CGO_ENABLED=0 go vet -tags scarf_static ./...
     CGO_ENABLED=0 golangci-lint run ./...
+    CGO_ENABLED=0 golangci-lint run --build-tags scarf_static ./...
+    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags scarf_static ./...
     CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
     CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
 
@@ -36,8 +39,20 @@ test-rust:
 test-go: test-rust
     SCARF_TEST_LIB="$(realpath target/release/libdemo.so)" CGO_ENABLED=0 go test -count=1 ./...
 
+# Build zero-glibc Linux musl Static-PIE demo binary
+build-static:
+    RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=pie -C strip=symbols -C link-arg=-Wl,--export-dynamic-symbol=__scarf_*" cargo build --release --target x86_64-unknown-linux-musl -p demo --bin demo-static
+
+# Run zero-glibc Static-PIE tests (pure static Go ELF, no libc/libdl)
+test-static: build-static
+    SCARF_TEST_LIB="$(realpath target/x86_64-unknown-linux-musl/release/demo-static)" CGO_ENABLED=0 go test -tags scarf_static -count=1 ./...
+
+# Run zero-glibc Static-PIE benchmarks
+bench-static: build-static
+    SCARF_TEST_LIB="$(realpath target/x86_64-unknown-linux-musl/release/demo-static)" CGO_ENABLED=0 go test -tags scarf_static -run='^$' -bench=. -benchmem ./examples/demo
+
 # Run all tests
-test: test-go
+test: test-go test-static
 
 # Run purego zero-alloc and callback benchmarks
 bench: test-rust

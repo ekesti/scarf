@@ -9,6 +9,10 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "demo-static"
+path = "src/bin/demo_static.rs"
+
 [dependencies]
 scarf.workspace = true
 
