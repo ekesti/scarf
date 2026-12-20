@@ -7,8 +7,6 @@
 
 Strongly typed, async-native Rust-to-Go FFI without `cgo`. Annotate a Rust module with `#[scarf::bridge]` and generate idiomatic Go packages backed by [`c0`](https://c0.ekesti.dev) and [`purego`](https://github.com/ebitengine/purego) (`CGO_ENABLED=0` on desktop, native packaging on Android and iOS).
 
-[Documentation](https://scarf.ekesti.dev) · [Demo (Rust)](rust/examples/demo/src/lib.rs) · [Demo (Go)](examples/demo/demo_test.go) · [Prebuilt bindings (`zerocgo`)](https://github.com/zerocgo)
-
 - **Rich types, zero boilerplate:** zero-copy borrows (`&str`, `&[u8]`, `#[scarf(pod)]` slices), `Arc<T>` objects, typed `Result<T, E>` errors, enums, and Go `interface` callbacks.
 - **Async natively:** `async fn` maps to `(ctx context.Context, ...) (T, error)` via `Waker` (Tokio-ready); canceling `ctx` drops the Rust `Future`.
 - **Safe and shippable:** verifies ABI schema hash and POD layouts on load, catches Rust panics as `*scarf.PanicError`, and supports embedded releases or LTO bundling via `scarf bundle`.
@@ -45,6 +43,11 @@ if err := calc.Init(scarf.WithPath("./target/release/libcalc.so")); err != nil {
 sum := calc.Add(20, 22)
 val, err := calc.Compute(ctx, sum) // canceling ctx drops the Rust Future
 ```
+
+#### Links
+
+- [Documentation](https://scarf.ekesti.dev)
+- [Prebuilt bindings (zerocgo)](https://github.com/zerocgo)
 
 ### License
 
