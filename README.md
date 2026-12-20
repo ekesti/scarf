@@ -7,7 +7,7 @@
 
 Strongly typed, async-native Rust-to-Go FFI without `cgo`. Annotate a Rust module with `#[scarf::bridge]` and generate idiomatic Go packages backed by [`c0`](https://c0.ekesti.dev) and [`purego`](https://github.com/ebitengine/purego) (`CGO_ENABLED=0` on desktop, native packaging on Android and iOS).
 
-Looking for ready-to-use bindings? See [`zerocgo`](https://github.com/zerocgo) for prebuilt no-`cgo` Go libraries powered by `scarf`.
+[Documentation](https://scarf.ekesti.dev) · [Demo (Rust)](rust/examples/demo/src/lib.rs) · [Demo (Go)](examples/demo/demo_test.go) · [Prebuilt bindings (`zerocgo`)](https://github.com/zerocgo)
 
 - **Rich types, zero boilerplate:** zero-copy borrows (`&str`, `&[u8]`, `#[scarf(pod)]` slices), `Arc<T>` objects, typed `Result<T, E>` errors, enums, and Go `interface` callbacks.
 - **Async natively:** `async fn` maps to `(ctx context.Context, ...) (T, error)` via `Waker` (Tokio-ready); canceling `ctx` drops the Rust `Future`.
@@ -45,14 +45,6 @@ if err := calc.Init(scarf.WithPath("./target/release/libcalc.so")); err != nil {
 sum := calc.Add(20, 22)
 val, err := calc.Compute(ctx, sum) // canceling ctx drops the Rust Future
 ```
-
-#### Documentation
-
-Full guides and API reference live at [scarf.ekesti.dev](https://scarf.ekesti.dev):
-
-- [Quick Start](https://scarf.ekesti.dev/guides/quickstart) · [Types and Lifetimes](https://scarf.ekesti.dev/guides/types-and-lifetimes) · [Callbacks](https://scarf.ekesti.dev/guides/callbacks) · [Async](https://scarf.ekesti.dev/guides/async)
-- [Loading and Verification](https://scarf.ekesti.dev/guides/loading-and-verification) · [Packaging and Bundling](https://scarf.ekesti.dev/guides/packaging-and-bundling) · [Reference](https://scarf.ekesti.dev/reference)
-- End-to-end demo: [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](examples/demo/demo_test.go)
 
 ### License
 
