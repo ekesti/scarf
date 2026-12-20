@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ekesti/scarf"
+	"ekesti.dev/scarf"
 )
 
 func demoLibPath(t testing.TB) string {

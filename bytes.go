@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/ekesti/c0/rt"
+	"ekesti.dev/c0/rt"
 )
 
 type ownedBytesState struct {

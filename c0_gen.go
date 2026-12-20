@@ -7,7 +7,7 @@ package scarf
 import (
 	"structs"
 
-	_ "github.com/ekesti/c0/rt"
+	_ "ekesti.dev/c0/rt"
 )
 
 type _c0_cbframe_scarfTrampolineCB struct {

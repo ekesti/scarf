@@ -2,7 +2,7 @@
 
 package scarf
 
-import "github.com/ekesti/scarf/internal/dlfcn"
+import "ekesti.dev/scarf/internal/dlfcn"
 
 func openSharedLib(path string) (uintptr, error) {
 	return dlfcn.Open(path)

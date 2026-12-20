@@ -5,7 +5,7 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/ekesti/c0/rt"
+	"ekesti.dev/c0/rt"
 )
 
 const maxSyscallArgs = 32

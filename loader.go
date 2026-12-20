@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/ekesti/c0/rt"
+	"ekesti.dev/c0/rt"
 )
 
 // LoadOptions configures how a Rust library is located, verified, and loaded.

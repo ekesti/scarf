@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-pub const DEFAULT_RUNTIME_IMPORT: &str = "github.com/ekesti/scarf";
+pub const DEFAULT_RUNTIME_IMPORT: &str = "ekesti.dev/scarf";
 
 pub(crate) fn format_runtime_import(runtime_import: &str) -> String {
     if runtime_import == "scarf" || runtime_import.ends_with("/scarf") {
@@ -156,7 +156,7 @@ mod tests {
             "math",
             "math",
             "mylib",
-            "github.com/ekesti/scarf",
+            "ekesti.dev/scarf",
             "libs",
             "linux",
             "amd64",
@@ -170,7 +170,7 @@ mod tests {
             "math",
             "math",
             "mylib",
-            "github.com/ekesti/scarf",
+            "ekesti.dev/scarf",
             "libs",
             "linux",
             "amd64",
@@ -183,7 +183,7 @@ mod tests {
             "math",
             "math",
             "mylib",
-            "github.com/ekesti/scarf",
+            "ekesti.dev/scarf",
             "libs",
             "darwin",
             "arm64",
@@ -196,7 +196,7 @@ mod tests {
             "math",
             "math",
             "mylib",
-            "github.com/ekesti/scarf",
+            "ekesti.dev/scarf",
             "libs",
             "windows",
             "amd64",

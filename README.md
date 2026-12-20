@@ -2,25 +2,31 @@
 
 [![CI](https://github.com/ekesti/scarf/actions/workflows/ci.yml/badge.svg)](https://github.com/ekesti/scarf/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/scarf.svg)](https://crates.io/crates/scarf)
-[![Go Reference](https://pkg.go.dev/badge/github.com/ekesti/scarf.svg)](https://pkg.go.dev/github.com/ekesti/scarf)
+[![Go Reference](https://pkg.go.dev/badge/ekesti.dev/scarf.svg)](https://pkg.go.dev/ekesti.dev/scarf)
 
-Strongly typed Rust-to-Go FFI bindings without `cgo`.
+Strongly typed, async-native Rust-to-Go FFI without `cgo`.
 
-`scarf` parses Rust modules annotated with `#[scarf::bridge]` and generates Go packages that call compiled Rust `cdylib` libraries at runtime via [`c0`](https://github.com/ekesti/c0) and [`purego`](https://github.com/ebitengine/purego). Go binaries build with `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64` and `arm64`), verify protocol versions and ABI schema hashes on load, and catch Rust panics across the boundary.
+`scarf` reads Rust modules annotated with `#[scarf::bridge]` and generates idiomatic Go packages powered by [`c0`](https://github.com/ekesti/c0) and [`purego`](https://github.com/ebitengine/purego): no reflection, no `extern "C"` boilerplate, and `CGO_ENABLED=0` on desktop.
 
-Looking for ready-to-use bindings? Visit [`zerocgo`](https://github.com/zerocgo) for a collection of prebuilt no-`cgo` Go libraries powered by `scarf` (such as `resvg`, `image`, `tantivy`, `regex`, `quickjs`, `pdf`, and `rapier`).
+Looking for ready-to-use bindings? See [`zerocgo`](https://github.com/zerocgo) for prebuilt no-`cgo` Go libraries powered by `scarf` (`resvg`, `image`, `tantivy`, `regex`, `quickjs`, `pdf`, `rapier`, `rodio`, and more).
+
+#### Highlights
+
+- **Zero `cgo` on desktop, native packaging on mobile**: `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64`, `arm64`), plus `android` (`jniLibs`) and `ios` (static `.a` with dead-strip-safe symbol tables).
+- **Idiomatic types and zero-copy borrows**: `&str`, `&[u8]`, `&mut [u8]`, `#[scarf(pod)]` slices, `OwnedBytes`, concurrent-safe `Arc<T>` objects, `Result<T, E>`, unit and payload enums, and Go `interface` callbacks (`&dyn` / `Box<dyn>` traits).
+- **Async natively**: `#[scarf(export)] async fn` maps directly to `(ctx context.Context, ...) (T, error)` via `Waker` (Tokio-ready); canceling `ctx` drops the Rust `Future`.
+- **ABI-verified and panic-safe**: checks protocol version, ABI schema hash, and POD struct layout on load; catches Rust panics as `*scarf.PanicError`.
+- **Zero-setup distribution and LTO bundling**: embed gzip-compressed binaries for `go get`, or run `scarf bundle` to merge multiple `scarf` dependencies into one LTO-deduplicated library.
 
 #### Quick Start
 
-##### 1. Annotate a Rust `cdylib` crate
+##### 1. Write a Rust `cdylib` crate
 
-```sh
-cargo add scarf
-```
+Configure `Cargo.toml` with `crate-type = ["cdylib"]` and add `scarf` (`cargo add scarf`), then annotate your bridge module in `src/lib.rs`:
 
 ```rust
 #[scarf::bridge]
-pub mod math {
+pub mod calc {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     #[scarf(pod)]
@@ -31,7 +37,7 @@ pub mod math {
     }
 
     #[scarf(export)]
-    pub enum MathError {
+    pub enum CalcError {
         DivisionByZero,
     }
 
@@ -58,118 +64,555 @@ pub mod math {
     }
 
     #[scarf(export)]
-    pub fn divide(a: f64, b: f64) -> Result<f64, MathError> {
+    pub fn divide(a: f64, b: f64) -> Result<f64, CalcError> {
         if b == 0.0 {
-            return Err(MathError::DivisionByZero);
+            return Err(CalcError::DivisionByZero);
         }
         Ok(a / b)
+    }
+
+    #[scarf(export)]
+    pub async fn compute(x: i64) -> i64 {
+        x * 2
     }
 }
 ```
 
-##### 2. Build the shared library and generate Go bindings
+##### 2. Build the shared library and generate the Go package
 
 ```sh
+cargo build --release                                           # -> target/release/libcalc.{so,dylib,dll}
 cargo install scarf --features cli
-cargo build --release -p mylib
-scarf gen --input src/lib.rs --out ../go/math --pkg math --lib mylib
+scarf gen --input src/lib.rs --out ./calc --pkg calc --lib calc
 ```
 
-You can also invoke code generation from `build.rs` via `scarf::codegen::generate` with `features = ["codegen"]`.
+`scarf gen` writes `./calc/calc_gen.go` (a regular Go package backed by the `ekesti.dev/scarf` runtime) and `./calc/calc_abi_test.go` (an ABI layout verification test).
 
-##### 3. Call from Go
+##### 3. Load and call from Go
+
+Add the `scarf` Go runtime (imported by `calc_gen.go`):
 
 ```sh
-go get github.com/ekesti/scarf
+go get ekesti.dev/scarf
 ```
+
+Import the generated `calc` package in `main.go` and point it at the compiled shared library:
 
 ```go
-sum := math.DotSum([]math.Vec2{{X: 3, Y: 4}, {X: 1, Y: 2}})
+package main
 
-counter := math.NewCounter(10)
-defer counter.Close()
-total := counter.Add(5)
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
 
-if _, err := math.Divide(10, 0); errors.Is(err, math.MathErrorDivisionByZero) {
-	// Typed Rust error matched in Go
+	"ekesti.dev/scarf"
+	"example.com/myapp/calc" // generated by `scarf gen`
+)
+
+func main() {
+	// Load the compiled cdylib explicitly (or omit Init and set SCARF_CALC_LIB,
+	// or embed the library with `scarf gen --embed-dir`).
+	if err := calc.Init(scarf.WithPath("./target/release/libcalc.so")); err != nil {
+		log.Fatal(err)
+	}
+
+	sum := calc.DotSum([]calc.Vec2{{X: 3, Y: 4}, {X: 1, Y: 2}})
+
+	counter := calc.NewCounter(10)
+	defer counter.Close()
+	total := counter.Add(5)
+
+	if _, err := calc.Divide(10, 0); errors.Is(err, calc.CalcErrorDivisionByZero) {
+		fmt.Println("typed Rust error:", err)
+	}
+
+	val, err := calc.Compute(context.Background(), 21) // canceling ctx drops the Rust Future
+	fmt.Println(sum, total, val, err)
 }
 ```
 
-For `async fn`, `OwnedBytes`, and Go callbacks, see [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](examples/demo/demo_test.go).
-
-#### Supported Types and Attributes
-
-| Rust | Go | Notes |
-| --- | --- | --- |
-| `bool`, `i8..i64`, `u8..u64`, `isize`, `usize`, `f32`, `f64` | Matching primitives | Passed by value |
-| `&str`, `&[u8]`, `&mut [u8]` | `string`, `[]byte` | Zero-copy borrow for the duration of the call |
-| `#[scarf(pod)] struct`, `&[Pod]`, `&mut [Pod]` | `struct` (`structs.HostLayout`), `[]Pod` | Size, alignment, and field offsets checked on load |
-| `scarf::OwnedBytes` | `*scarf.OwnedBytes` | Zero-copy Rust-owned buffer; release with `Close()` |
-| `String`, `Vec<T>`, `Option<T>` | `string`, `[]T`, `*T` | Value-copied across the boundary |
-| `#[scarf(record)] struct` | `struct` | Arbitrary nested value types |
-| `#[scarf(export)] enum` | `uint32` constants or sealed interface + variant structs | Pure unit enums generate `uint32` constants; enums with payloads generate sealed interfaces; both implement `error` in `Result` |
-| `#[scarf(object)] struct` | `*Object` with `Close()` | Backed by `Arc<T>`; safe for concurrent calls |
-| `#[scarf(callback)] trait` | `interface` | Borrowed (`&dyn`) or owned (`Box<dyn>`); supports `Result<T, E>` |
-| `Result<T, E>` | `(T, error)` | Rust panics return `*scarf.PanicError` |
-| `#[scarf(export)] async fn` | `(ctx context.Context, ...) (T, error)` | Bridges any Rust `Future` via `Waker`; canceling `ctx` drops the `Future` (enable the `tokio` feature for Tokio reactors) |
-
-#### Library Loading
-
-Package-level functions load the default `*Library` lazily on first call. Call `Init(opts...)` at startup to handle load errors explicitly, or `Open(opts...)` to manage separate instances.
-
-Libraries resolve in this order:
-
-1. Explicit path (`scarf.WithPath`)
-2. Environment variable (`DefaultEnvVar`, such as `SCARF_MYLIB_LIB`, or `scarf.WithEnvVar`)
-3. Custom search directories (`scarf.WithSearchDirs`)
-4. Executable directory (and `../Frameworks` on macOS)
-5. Embedded binary (`scarf.WithEmbedded`), extracted to a SHA-256-keyed cache
-
-Pass `scarf.WithSHA256` to verify the file digest before loading.
-
-#### Packaging and Bundling
-
-##### Embedding Binaries
-
-Pass `--embed-dir <rel_dir>` (or `GenerateOptions.embed_dir`) to emit 6 build-tagged `<pkg>_embed_<os>_<arch>.go` files that embed `<rel_dir>/<os>_<arch>/<lib>`. Add `--embed-gzip` (`GenerateOptions.embed_gzip`) to embed gzip-compressed `<lib>.gz` files, which `scarf.WithEmbedded` detects and decompresses on demand:
-
 ```sh
-scarf gen --input src/lib.rs --out ../go/math --pkg math --lib mylib --embed-dir libs --embed-gzip
+CGO_ENABLED=0 go run .
 ```
 
-To keep `main` free of compiled binaries while giving Go users zero-setup `go get`, build (and gzip) the 6 `cdylib` targets during CI release, run `scarf gen ... --embed-dir libs --embed-gzip`, and tag that detached release commit (`vX.Y.Z`).
+#### Documentation
 
-##### Deduplicating Multiple Packages
+Expand any topic below for full usage details, Rust/Go examples, and CLI reference. Full end-to-end examples live in [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](examples/demo/demo_test.go).
 
-Generated embed files carry the `!scarf_noembed` build constraint. Apps importing multiple `scarf` Go packages can merge their Rust crates into one shared library without publishing crates to crates.io:
+<details>
+<summary><strong>1. Attributes, Type Mapping, and Lifetimes</strong>: full type table, <code>pod</code> vs <code>record</code>, zero-copy buffers, enums, objects, and panics</summary>
+
+##### Bridge Attributes
+
+| Attribute | Target | Purpose |
+| --- | --- | --- |
+| `#[scarf::bridge]` | `pub mod <name>` | Marks a Rust module as an FFI bridge and generates C-ABI exports |
+| `#[scarf(export)]` | `pub fn`, `pub async fn`, `pub enum`, `impl` methods | Exposes a function, async function, enum, or object method to Go |
+| `#[scarf(pod)]` | `pub struct` (`Clone, Copy`) | Plain-old-data `#[repr(C)]` struct for zero-copy value and slice passing |
+| `#[scarf(record)]` | `pub struct` | Arbitrary nested value struct (supports `String`, `Vec`, `Option`, enums, nested records) |
+| `#[scarf(object)]` | `pub struct` | Opaque heap object backed by `Arc<T>` with `&self` methods and `Close()` in Go |
+| `#[scarf(callback)]` | `pub trait: Send + Sync` | Exposes a Rust trait implemented by Go interfaces (`&dyn` or `Box<dyn>`) |
+
+##### Type Mapping
+
+| Rust | Go | Transfer Mechanism |
+| --- | --- | --- |
+| `bool`, `i8..i64`, `u8..u64`, `isize`, `usize`, `f32`, `f64` | `bool`, `int8..int64`, `uint8..uint64`, `int`, `uint`, `float32`, `float64` | Passed directly in registers |
+| `&str`, `&[u8]`, `&mut [u8]` | `string`, `[]byte` | Zero-copy pointer + length borrow for call duration |
+| `#[scarf(pod)] struct` | `struct` (`structs.HostLayout`) | Passed directly; layout verified at load time |
+| `&[Pod]`, `&mut [Pod]` | `[]Pod` | Zero-copy slice borrow (supports in-place mutation) |
+| `scarf::OwnedBytes` | `*scarf.OwnedBytes` | Zero-copy Rust-owned buffer; read via `Bytes()`, free via `Close()` |
+| `String`, `Vec<T>`, `Option<T>` | `string`, `[]T`, `*T` (`nil` for `None`) | Wire-encoded value copy across boundary |
+| `#[scarf(record)] struct` | `struct` | Wire-encoded value copy across boundary |
+| `#[scarf(export)] enum` (unit) | `type E uint32` + typed constants | Passed by value; implements `error` in `Result` |
+| `#[scarf(export)] enum` (payload) | Sealed `interface` + per-variant structs | Wire-encoded; implements `error` in `Result` |
+| `#[scarf(object)] struct` / `&Self` / `&Other` | `*Object` (`Close()`) | Opaque handle backed by `Arc<T>` |
+| `&dyn Trait` / `Box<dyn Trait>` | Go `interface` | Borrowed (sync) or owned (thread-safe) callback handle |
+| `Result<T, E>` / `Result<(), E>` | `(T, error)` / `error` | Typed error `E` or `*scarf.PanicError` |
+| `#[scarf(export)] async fn` | `(ctx context.Context, ...) (T, error)` | Waker-bridged `Future` |
+
+##### `#[scarf(pod)]` vs `#[scarf(record)]`
+
+- **`#[scarf(pod)]`** is for flat C-compatible structs (`#[derive(Clone, Copy)]`, primitives and nested `pod` structs). `scarf` automatically applies `#[repr(C)]` in Rust and `structs.HostLayout` in Go, checks size/alignment/field offsets on library load, and lets you pass `&[Pod]` / `&mut [Pod]` with zero allocations:
+
+```rust
+#[scarf(pod)]
+#[derive(Clone, Copy)]
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+#[scarf(export)]
+pub fn scale_in_place(rects: &mut [Rect], factor: f32) {
+    for r in rects { r.w *= factor; r.h *= factor; }
+}
+```
+
+- **`#[scarf(record)]`** is for nested value structs with owned fields (`String`, `Vec<T>`, `Option<T>`, enums, `pod` structs, or other records):
+
+```rust
+#[scarf(record)]
+pub struct Profile {
+    pub name: String,
+    pub scores: Vec<f64>,
+    pub note: Option<String>, // *string in Go (nil when None)
+    pub bounds: Rect,
+}
+```
+
+##### Zero-Copy Buffers (`&mut [u8]` and `scarf::OwnedBytes`)
+
+- **Caller-provided buffers**: accept `&mut [u8]` (or `&mut [Pod]`) in Rust to write directly into a Go slice with `0 allocs/op`. For unknown output sizes, return the required length so Go can resize and retry when `dst` is too small.
+- **Rust-owned buffers (`scarf::OwnedBytes`)**: when Rust allocates a large result (for example, an encoded PNG or rendered framebuffer), return `scarf::OwnedBytes::new(vec)`. In Go, read the underlying memory directly without copying and release it with `Close()`:
+
+```rust
+use scarf::OwnedBytes;
+
+#[scarf(export)]
+pub fn render_rgba(width: u32, height: u32) -> OwnedBytes {
+    let pixels = vec![255u8; (width * height * 4) as usize];
+    OwnedBytes::new(pixels)
+}
+```
+
+```go
+buf := pkg.RenderRgba(800, 600)
+defer buf.Close()
+pixels := buf.Bytes() // zero-copy view into Rust memory; nil after Close()
+```
+
+##### Enums and Typed Errors
+
+- **Unit enums** generate `uint32` constants (`CalcErrorDivisionByZero`) that implement `error` and match via `errors.Is`:
+  ```go
+  if _, err := calc.Divide(10, 0); errors.Is(err, calc.CalcErrorDivisionByZero) { ... }
+  ```
+- **Payload enums** generate a sealed Go interface (`Shape`, `MathError`) plus one struct per variant (tuple variants expose a `Value` field; struct variants keep their named fields):
+
+```rust
+#[scarf(export)]
+pub enum Shape {
+    Empty,
+    Circle(f64),
+    Box { width: f64, height: f64 },
+}
+
+#[scarf(export)]
+pub enum MathError {
+    DivisionByZero,
+    NegativeInput { value: f64 },
+}
+```
+
+```go
+area := demo.ShapeArea(demo.ShapeBox{Width: 3, Height: 4})
+
+switch s := demo.MakeShape(1, 5, 0).(type) {
+case demo.ShapeEmpty:
+case demo.ShapeCircle:
+	fmt.Println("radius:", s.Value)
+case demo.ShapeBox:
+	fmt.Println("box:", s.Width, s.Height)
+}
+
+if _, err := demo.SafeDiv(-3.5, 2); err != nil {
+	var neg demo.MathErrorNegativeInput
+	if errors.As(err, &neg) {
+		fmt.Println("negative input:", neg.Value)
+	}
+}
+```
+
+##### Objects (`#[scarf(object)]`) and Lifetimes
+
+- An object struct is stored behind `Arc<T>` in Rust. All exported methods take `&self` and can be called concurrently from multiple goroutines (use `Atomic*`, `Mutex`, or `RwLock` for interior mutability).
+- Methods can accept other objects by reference (`pub fn merge_from(&self, other: &Self) -> i64`), including passing the same handle to itself (`c.MergeFrom(c)`) without deadlocking.
+- Call `defer obj.Close()` when finished. `Close()` is idempotent, and closing a handle while an `async` method is still running returns immediately while the in-flight Rust `Future` completes on its cloned `Arc<T>`.
+
+##### Panic Safety
+
+Every FFI entrypoint runs inside `std::panic::catch_unwind`:
+
+- If the Rust function returns `Result<T, E>` (or is `async fn`), a Rust panic returns a `*scarf.PanicError` as Go's `error` (matchable with `errors.As`).
+- If the Rust function is infallible, Go panics with `*scarf.PanicError` (recoverable with `recover()`) instead of aborting the process.
+
+</details>
+
+<details>
+<summary><strong>2. Go Callbacks (<code>#[scarf(callback)] trait</code>)</strong>: borrowed <code>&amp;dyn</code>, multi-threaded <code>Box&lt;dyn&gt;</code>, and <code>Result</code> returns</summary>
+
+Annotate a `Send + Sync` Rust trait with `#[scarf(callback)]`. `scarf` generates a matching Go interface and routes calls through a single compiled `c0` trampoline.
+
+##### Borrowed (`&dyn Trait`) vs Owned (`Box<dyn Trait>`)
+
+- **`&dyn Trait`** is borrowed for the duration of the FFI call. It has the lowest overhead and is automatically released when the call returns.
+- **`Box<dyn Trait>`** transfers ownership to Rust. You can move it onto Rust OS worker threads (`std::thread::spawn`), pass it into async tasks, or store it inside a `#[scarf(object)]`. When Rust drops the `Box`, the Go callback handle is automatically released.
+- Large return payloads (for example, returning a multi-KB `[]byte` or `string` from Go to Rust) are drained automatically in a single callback invocation.
+
+```rust
+#[scarf(callback)]
+pub trait ProgressListener: Send + Sync {
+    fn on_step(&self, step: u32, label: &str) -> bool;
+    fn transform_blob(&self, data: &[u8]) -> Vec<u8>;
+}
+
+#[scarf(callback)]
+pub trait KeyResolver: Send + Sync {
+    fn resolve(&self, key: &str) -> Result<String, MathError>;
+    fn validate(&self, key: &str) -> Result<(), String>;
+}
+
+#[scarf(export)]
+pub fn run_sync(steps: u32, listener: &dyn ProgressListener) -> u32 {
+    let mut done = 0;
+    for s in 1..=steps {
+        if !listener.on_step(s, &format!("step-{s}")) {
+            break;
+        }
+        done += 1;
+    }
+    done
+}
+
+#[scarf(export)]
+pub fn run_on_worker(steps: u32, listener: Box<dyn ProgressListener>) -> u32 {
+    std::thread::spawn(move || {
+        (1..=steps).take_while(|&s| listener.on_step(s, "worker")).count() as u32
+    })
+    .join()
+    .unwrap_or(0)
+}
+```
+
+```go
+type myListener struct{}
+
+func (myListener) OnStep(step uint32, label string) bool {
+	fmt.Printf("%s (%d)\n", label, step)
+	return true
+}
+
+func (myListener) TransformBlob(data []byte) []byte {
+	out := make([]byte, len(data))
+	for i, b := range data {
+		out[i] = b ^ 0xff
+	}
+	return out
+}
+
+// Implement Result-returning callbacks with standard Go errors.
+type mapResolver map[string]string
+
+func (r mapResolver) Resolve(key string) (string, error) {
+	v, ok := r[key]
+	if !ok {
+		return "", demo.MathErrorDivisionByZero{} // typed Rust error propagated back to Rust
+	}
+	return v, nil
+}
+
+func (r mapResolver) Validate(key string) error {
+	if key == "" {
+		return errors.New("empty key")
+	}
+	return nil
+}
+```
+
+</details>
+
+<details>
+<summary><strong>3. Async Functions (<code>async fn</code> &lt;-&gt; <code>context.Context</code>)</strong>: Waker bridging, cancellation, object async methods, and Tokio</summary>
+
+Export any free `async fn` or `#[scarf(object)]` `async fn` method with `#[scarf(export)]`. `scarf` generates a Go function whose first parameter is `ctx context.Context` and whose return type is `(T, error)` (or `error` for `()`):
+
+```rust
+#[scarf::bridge]
+pub mod jobs {
+    use scarf::OwnedBytes;
+
+    #[scarf(export)]
+    pub async fn fetch_blob(url: String) -> Result<OwnedBytes, String> {
+        let body = do_async_fetch(&url).await.map_err(|e| e.to_string())?;
+        Ok(OwnedBytes::new(body))
+    }
+
+    #[scarf(object)]
+    pub struct Client { /* ... */ }
+
+    impl Client {
+        #[scarf(export)]
+        pub async fn query(&self, sql: String) -> Result<String, String> {
+            // `self` is an Arc<Client> clone, safe even if Go calls client.Close() mid-flight
+            self.run_query(&sql).await
+        }
+    }
+}
+```
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+defer cancel()
+
+blob, err := jobs.FetchBlob(ctx, "https://example.com/data")
+if err != nil {
+	// If ctx expired, the Rust Future has already been dropped and err is context.DeadlineExceeded.
+	return err
+}
+defer blob.Close()
+```
+
+##### How It Works
+
+1. Calling the Go function creates the Rust `Future` and registers a lightweight Rust `Waker` backed by a buffered Go channel (no OS thread is parked waiting on the future).
+2. Whenever Rust calls `waker.wake()`, the waiting goroutine polls the `Future` across FFI until it returns `Poll::Ready`.
+3. If `ctx.Done()` fires first, Go stops waiting and calls Rust's `future_drop`, immediately dropping the `Future` and running all `Drop` cleanup guards.
+4. **Tokio support**: standard runtime-agnostic futures need no extra features. If your crate awaits Tokio timers, sockets, or `tokio::spawn`, enable the `tokio` feature so `scarf` polls futures inside a shared multi-threaded Tokio runtime:
 
 ```sh
+cargo add scarf --features tokio
+```
+
+</details>
+
+<details>
+<summary><strong>4. Code Generation (<code>scarf gen</code> and <code>build.rs</code>)</strong>: generated files, ABI tests, and CLI flags</summary>
+
+##### What `scarf gen` Produces
+
+Running `scarf gen --input src/lib.rs --out ./calc --pkg calc --lib calc` writes:
+
+1. **`<pkg>_gen.go`**:
+   - Go types, constants, interfaces, and wrappers for every exported item.
+   - Package constants: `DefaultLibName`, `DefaultEnvVar` (e.g. `SCARF_CALC_LIB`), `DefaultModuleName`, `ExpectedProtocolVersion`, and `ExpectedSchemaHash`.
+   - Entrypoints: `Init(opts ...scarf.Option) error`, `Open(opts ...scarf.Option) (*Library, error)`, `SetDefaultOptions(opts ...scarf.Option)`, and package-level wrappers delegating to the default `*Library`.
+   - A `//scarf:crate ...` directive recording the Rust crate location so `scarf bundle` can discover it automatically.
+2. **`<pkg>_abi_test.go`**:
+   - An auto-generated `go test` verifying that the compiled `cdylib` loads cleanly and matches `ExpectedProtocolVersion`, `ExpectedSchemaHash`, and all `#[scarf(pod)]` struct layouts.
+3. **`<pkg>_embed_<os>_<arch>.go`** (only when `--embed-dir` is set):
+   - Six build-tagged files (`//go:build <os> && <arch> && !scarf_noembed`) embedding `<embed_dir>/<os>_<arch>/<lib>` (or `<lib>.gz` with `--embed-gzip`) and registering it via `SetDefaultOptions(scarf.WithEmbedded(...))`.
+
+##### Generating from `build.rs`
+
+Instead of installing the CLI, you can invoke the generator directly from a Rust `build.rs` with `features = ["codegen"]`:
+
+```toml
+[build-dependencies]
+scarf = { version = "*", default-features = false, features = ["codegen"] }
+```
+
+```rust
+fn main() {
+    println!("cargo:rerun-if-changed=src/lib.rs");
+    let mut opts = scarf::codegen::GenerateOptions::new("src/lib.rs", "../go/calc", "calc");
+    opts.lib_name = "calc".into();
+    scarf::codegen::generate(&opts).expect("scarf codegen failed");
+}
+```
+
+##### `scarf gen` Flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-i, --input <PATH>` | required | Rust source file containing `#[scarf::bridge]` |
+| `-o, --out <DIR>` | required | Output directory for generated Go files |
+| `-p, --pkg <NAME>` | required | Go package name |
+| `-l, --lib <STEM>` | same as `--pkg` | Shared library stem (`calc` -> `libcalc.so` / `libcalc.dylib` / `calc.dll`) |
+| `-m, --module <NAME>` | auto | Select a specific `#[scarf::bridge]` module when a file defines more than one |
+| `--embed-dir <REL_DIR>` | none | Relative directory under `--out` holding `<os>_<arch>/<lib>` to generate 6 embed files |
+| `--embed-gzip` | `false` | Embed gzip-compressed `<lib>.gz` files (decompressed on demand by `scarf`) |
+| `--runtime-import <PATH>` | `ekesti.dev/scarf` | Go import path for the `scarf` runtime package |
+| `--no-gofmt` | `false` | Skip running `gofmt` on generated Go files |
+
+</details>
+
+<details>
+<summary><strong>5. Library Loading, Verification, and Runtime Options</strong>: lazy init vs <code>Open</code>, 7-step resolution, Linux <code>memfd</code>, and ABI checks</summary>
+
+##### Lazy Default vs `Init` vs `Open`
+
+- **Package-level functions** (e.g. `calc.DotSum(...)`) lazily open the default `*Library` on first call using any registered default options (such as embedded binaries).
+- **`calc.Init(opts...)`** loads and validates the default library eagerly at startup so you can handle errors explicitly instead of panicking on the first call.
+- **`calc.Open(opts...)`** returns an independent `*calc.Library` handle (useful in tests or when loading different library paths side by side).
+
+##### Resolution Order
+
+When opening a library, `scarf` checks sources in this order:
+
+1. **Explicit path**: `scarf.WithPath("/abs/or/rel/libcalc.so")`
+2. **Environment variable**: `DefaultEnvVar` (e.g. `SCARF_CALC_LIB`) or `scarf.WithEnvVar("MY_CALC_LIB")`
+3. **Static lookup or current process image**: `scarf.WithStaticLookup(fnAddr)` (used by iOS static bundles) or `scarf.WithSelf()`
+4. **Custom search directories**: `scarf.WithSearchDirs("./libs", "/usr/local/lib")`
+5. **Executable directory**: directory containing the running binary (and `../Frameworks` on macOS)
+6. **Embedded bytes**: `scarf.WithEmbedded(data)` (raw or gzip-compressed):
+   - On desktop Linux (`amd64`/`arm64`), loads straight from memory via `memfd_create` when allowed by the kernel/sandbox, avoiding disk writes.
+   - Otherwise extracts on demand to a SHA-256-keyed cache directory (override with `scarf.WithCacheDir`).
+7. **System dynamic linker**: bare filename via `dlopen("libcalc.so")` / `LoadLibrary` (`scarf.WithSystemLib("calc")`, used for system libraries and Android `jniLibs`).
+
+##### Runtime Options (`ekesti.dev/scarf`)
+
+| Option | Purpose |
+| --- | --- |
+| `scarf.WithPath(path)` | Load an explicit shared library file path |
+| `scarf.WithName(stem)` | Override the platform library stem name |
+| `scarf.WithEnvVar(name)` | Override the environment variable checked for a path |
+| `scarf.WithSearchDirs(dirs...)` | Append extra directories searched for the library |
+| `scarf.WithSHA256(hexDigest)` | Require the resolved library file to match a SHA-256 digest before `dlopen` |
+| `scarf.WithEmbedded(data)` | Provide raw or gzip-compressed library bytes (typically from `//go:embed`) |
+| `scarf.WithCacheDir(dir)` | Override the extraction cache directory for embedded binaries |
+| `scarf.WithSystemLib(stem)` | Load by stem name via the OS dynamic linker (clears embedded/static defaults) |
+| `scarf.WithSelf()` | Resolve symbols from the current executable image (`dlopen(NULL)`) |
+| `scarf.WithStaticLookup(fnAddr)` | Resolve symbols via a statically linked lookup table (dead-strip-safe on iOS) |
+
+##### Load-Time Safety Checks
+
+Before any exported function can run, `scarf` verifies:
+
+- Optional file SHA-256 digest (`WithSHA256`)
+- Wire protocol version (`ExpectedProtocolVersion`)
+- 64-bit ABI schema hash (`ExpectedSchemaHash`, catching mismatched bindings or stale `cdylib` builds immediately)
+- Exact size, alignment, and field offsets of every `#[scarf(pod)]` struct
+
+Each library path is loaded at most once per process and kept resident so Rust background threads and TLS destructors never race with `dlclose`/`FreeLibrary`.
+
+</details>
+
+<details>
+<summary><strong>6. Packaging, <code>scarf bundle</code>, and Mobile</strong>: zero-setup <code>go get</code> releases, LTO deduplication, feature flags, Android/iOS, and CLI flags</summary>
+
+##### 1. Publishing a Standalone Go Package (Zero-Setup `go get`)
+
+To let Go users `go get` your package without installing Rust while keeping `main` free of compiled binaries (the pattern used across [`zerocgo`](https://github.com/zerocgo)):
+
+1. In CI release, compile the `cdylib` for all 6 desktop targets (`linux`, `darwin`, `windows` x `amd64`, `arm64`), gzip-compress them, and stage them under `libs/<os>_<arch>/<platform_lib>.gz`:
+   ```text
+   libs/
+     linux_amd64/libcalc.so.gz
+     linux_arm64/libcalc.so.gz
+     darwin_amd64/libcalc.dylib.gz
+     darwin_arm64/libcalc.dylib.gz
+     windows_amd64/calc.dll.gz
+     windows_arm64/calc.dll.gz
+   ```
+2. Generate the 6 embed files:
+   ```sh
+   scarf gen --input src/lib.rs --out . --pkg calc --lib calc --embed-dir libs --embed-gzip
+   ```
+3. Commit `libs/` and `calc_embed_*.go` onto a detached release commit and push tag `vX.Y.Z`. Go users on all 6 desktop platforms can immediately `go get` and build with `CGO_ENABLED=0`.
+
+##### 2. Deduplicating Multiple `scarf` Dependencies (`scarf bundle`)
+
+When a Go application imports multiple `scarf`-powered packages (for example `zerocgo/resvg`, `zerocgo/image`, and `zerocgo/regex`), each package's individual embedded binary carries its own copy of Rust `std` and shared crates.
+
+`scarf bundle` eliminates that duplication automatically:
+
+1. Runs `go list -deps` on your Go project to discover every imported `scarf` package.
+2. Reads each package's `//scarf:crate` directive to locate its Rust crate source (no crates.io publishing required).
+3. Links all discovered Rust crates into **one single LTO-deduplicated library** and generates `scarf_bundle_<os>_<arch>.go` (`//go:build scarf_noembed`) registering the shared library for every package.
+
+```sh
+# Desktop: builds one gzip-compressed cdylib and embeds it under -tags scarf_noembed
 scarf bundle --dir . --out .
-# Or customize Cargo features per crate (ABI stays identical):
-scarf bundle --dir . --out . -F zerocgo-resvg=no-default,svgz -F zerocgo-image=no-default,png,webp,resize
+CGO_ENABLED=0 go build -tags scarf_noembed .
+
+# Customize Cargo features per crate (ABI stays identical)
+scarf bundle --dir . --out . \
+  -F zerocgo-resvg=no-default,svgz \
+  -F zerocgo-image=no-default,png,webp,resize
 CGO_ENABLED=0 go build -tags scarf_noembed .
 ```
 
-`scarf bundle` inspects `go list -deps` to discover imported `scarf` packages, reads their Rust sources via `//scarf:crate`, links all discovered `rlib`s into one LTO-deduplicated gzip-compressed `cdylib`, and emits `scarf_bundle_<os>_<arch>.go` (`scarf_noembed`) so every package shares one library handle.
+##### 3. Mobile Targets (Android and iOS)
+
+`scarf bundle` automatically selects the right packaging mode from `--target` / `--goos` (or override with `--mode`):
+
+| Mode | Default Platform | Output & Loading |
+| --- | --- | --- |
+| `embed` | Linux, macOS, Windows | Gzip-compressed `cdylib` embedded via `//go:embed` (`CGO_ENABLED=0`, `-tags scarf_noembed`) |
+| `system` | Android | Unembedded `.so` staged for APK `jniLibs`, registered with `scarf.WithSystemLib` |
+| `static` | iOS | Static library `.a` linked via `#cgo LDFLAGS`, with a generated static symbol lookup table (`scarf.WithStaticLookup`) so Apple `ld64 -dead_strip` cannot strip FFI exports |
+
+```sh
+# Android (produces libscarf_bundle.so for jniLibs + Go registration file)
+scarf bundle --dir . --out . --target aarch64-linux-android
+
+# iOS device and simulator (produces libscarf_bundle.a + static symbol lookup table)
+scarf bundle --dir . --out . --target aarch64-apple-ios
+scarf bundle --dir . --out . --target aarch64-apple-ios-sim
+```
+
+##### `scarf bundle` Flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-d, --dir <DIR>` | `.` | Go project directory inspected with `go list -deps` |
+| `-o, --out <DIR>` | `.` | Output directory for generated bundle Go file and staged library |
+| `-p, --pkg <NAME>` | inferred | Go package name for the generated bundle file |
+| `-l, --name <STEM>` | `scarf_bundle` | Output library stem name |
+| `-t, --target <TRIPLE>` | host | Rust target triple passed to `cargo build --target` |
+| `--goos <OS>` / `--goarch <ARCH>` | inferred | Target `GOOS`/`GOARCH` for build tags and filenames |
+| `--mode <embed\|system\|static>` | auto | Packaging mode (`static` on iOS, `system` on Android, `embed` on desktop) |
+| `--embed-dir <REL_DIR>` | `scarf_bundle_libs` | Relative directory under `--out` for staged bundle libraries |
+| `--no-gzip` | `false` | Stage uncompressed shared library instead of gzip-9 |
+| `--build-std` | `false` | Build Rust `std` with `-Z build-std=std,panic_unwind` size optimization |
+| `--include-tests` | `false` | Include `scarf` packages imported only by `*_test.go` |
+| `--extra-crate <DIR>` | none | Link additional local Rust crate directories into the same bundle (repeatable) |
+| `-F, --crate-features <SPEC>` | none | Per-crate Cargo features: `<crate>=[no-default,][feat1,feat2]` (repeatable) |
+| `--work-dir <DIR>` | temp | Reusable Cargo workspace directory to speed up repeated bundle builds |
+| `--runtime-import <PATH>` | `ekesti.dev/scarf` | Go import path for the `scarf` runtime package |
+| `--no-gofmt` | `false` | Skip running `gofmt` on generated Go files |
+
+</details>
 
 #### Performance
 
-`scarf` dispatches calls through [`c0`](https://github.com/ekesti/c0) assembly trampolines with pooled call frames and zero-copy slice and POD borrows.
-
-Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27.3 `CGO_ENABLED=0`, reproducible via `just bench`):
+FFI boundary overhead measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27 `CGO_ENABLED=0`, reproducible via `just bench`):
 
 | Benchmark | Time | Allocations |
-| --- | --- | --- |
-| Scalar call (`BenchmarkDemoAddF64ZeroAlloc`) | ~`44 ns/op` | `0 B/op`, `0 allocs/op` |
-| Borrowed POD slice sum (`BenchmarkDemoSumPodZeroAlloc`) | ~`369 ns/op` | `0 B/op`, `0 allocs/op` |
-| Go callback invoked from Rust (`BenchmarkDemoBorrowedCallback`) | ~`304 ns/op` | - |
-
-Real-world [`zerocgo`](https://github.com/zerocgo) bindings (release `cdylib`s with `lto = "fat"`):
-
-- `zerocgo/regex`: `1.53 GB/s` on 64 KB `FindAllInto` (43.3x faster than Go `regexp`, `0 B/op`)
-- `zerocgo/rodio`: `17.7 GB/s` decoding 5s stereo WAV (12.0x vs stdlib, `0 B/op`)
-- `zerocgo/image`: 1024x1024 PNG encoding 6.2x faster than stdlib `image/png`
-- `zerocgo/resvg` and `zerocgo/lyon`: render and tessellate into caller buffers with `0 allocs/op`
+| --- | ---: | ---: |
+| Scalar call (`BenchmarkDemoAddF64ZeroAlloc`) | ~44 ns/op | 0 B/op, 0 allocs |
+| Borrowed POD slice (`BenchmarkDemoSumPodZeroAlloc`) | ~369 ns/op | 0 B/op, 0 allocs |
+| Rust -> Go callback (`BenchmarkDemoBorrowedCallback`) | ~304 ns/op | - |
 
 ### License
 

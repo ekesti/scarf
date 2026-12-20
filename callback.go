@@ -9,7 +9,7 @@ import (
 	"unsafe"
 )
 
-//go:generate go run github.com/ekesti/c0/cmd/c0
+//go:generate go run ekesti.dev/c0/cmd/c0
 
 //c0:callback conv=c target=dispatchTrampoline
 type scarfTrampolineCB func(cbID, methodID, reqPtr, reqLen, outPtr, outCap, outMetaPtr uintptr) uintptr //nolint:unused // read by c0 codegen

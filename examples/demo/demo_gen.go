@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/ekesti/scarf"
+	"ekesti.dev/scarf"
 )
 
 const (
