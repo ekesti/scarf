@@ -1,0 +1,66 @@
+prophecy = 1
+
+[site]
+id = "scarf-docs"
+origin = "https://scarf.ekesti.dev"
+title = "Scarf"
+description = "Strongly typed, async-native Rust-to-Go FFI without cgo."
+preset = "docs"
+
+[i18n]
+default = "en"
+locales = ["en"]
+
+[[nav]]
+to = "/overview"
+label = "Overview"
+
+[[nav]]
+to = "/guides/quickstart"
+label = "Guides"
+
+[[nav]]
+to = "/reference"
+label = "Reference"
+
+[repo]
+url = "https://github.com/ekesti/scarf"
+branch = "main"
+dir = "docs"
+
+[theme]
+accent = "#e07a5f"
+scheme = "auto"
+
+[footer]
+note = "Copyright © 2026 Ekesti Labs · MIT"
+
+[[footer.groups]]
+title = "Start"
+links = [
+  { label = "Overview", to = "/overview" },
+  { label = "Quick Start", to = "/guides/quickstart" },
+  { label = "Types and Lifetimes", to = "/guides/types-and-lifetimes" },
+]
+
+[[footer.groups]]
+title = "Guides"
+links = [
+  { label = "Callbacks", to = "/guides/callbacks" },
+  { label = "Async", to = "/guides/async" },
+  { label = "Loading", to = "/guides/loading-and-verification" },
+  { label = "Packaging", to = "/guides/packaging-and-bundling" },
+]
+
+[[footer.groups]]
+title = "Reference"
+links = [
+  { label = "Reference Index", to = "/reference" },
+  { label = "Attributes", to = "/reference/attributes" },
+  { label = "CLI Reference", to = "/reference/cli" },
+  { label = "Runtime Options", to = "/reference/runtime-options" },
+  { label = "GitHub", to = "https://github.com/ekesti/scarf" },
+]
+
+[build]
+adapter = "vercel"

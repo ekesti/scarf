@@ -21,6 +21,7 @@
   };
 
   packages = with pkgs; [
+    bun
     delve
     go
     gofumpt

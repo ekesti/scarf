@@ -1,0 +1,17 @@
+preset = "docs"
+title = "Guides"
+toc = { depth = 3 }
+edit_link = true
+pagination = true
+breadcrumbs = true
+search = true
+
+[order]
+"." = [
+  "quickstart",
+  "types-and-lifetimes",
+  "callbacks",
+  "async",
+  "loading-and-verification",
+  "packaging-and-bundling",
+]
