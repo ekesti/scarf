@@ -12,6 +12,7 @@ const (
 	StatusErr     uintptr = 1
 	StatusPanic   uintptr = 2
 	StatusPending uintptr = 3
+	StatusDone    uintptr = 4
 )
 
 var (

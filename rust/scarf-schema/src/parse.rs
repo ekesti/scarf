@@ -629,14 +629,23 @@ fn parse_type(
                 "f64" => Ok(TypeRef::Scalar(ScalarKind::F64)),
                 "String" => Ok(TypeRef::String),
                 "OwnedBytes" => Ok(TypeRef::OwnedBytes),
+                "Stream" => {
+                    let arg = single_type_arg(&seg.arguments, "Stream")?;
+                    Ok(TypeRef::Stream(Box::new(parse_type(arg, self_type, ctx)?)))
+                }
                 "Box" => {
                     let arg = single_type_arg(&seg.arguments, "Box")?;
                     let Type::TraitObject(to) = arg else {
                         return Err(SchemaError::spanned(
                             ty,
-                            "Box<T> in #[scarf::bridge] only supports Box<dyn CallbackTrait>",
+                            "Box<T> in #[scarf::bridge] only supports Box<dyn CallbackTrait> or Box<dyn Iterator<Item = T>>",
                         ));
                     };
+                    if let Some(item_ty) = extract_iterator_item_bound(&to.bounds)? {
+                        return Ok(TypeRef::Iter(Box::new(parse_type(
+                            item_ty, self_type, ctx,
+                        )?)));
+                    }
                     let trait_name = parse_trait_object_name(to)?;
                     if ctx.callbacks.contains(&trait_name) {
                         Ok(TypeRef::CallbackOwned(trait_name))
@@ -685,11 +694,56 @@ fn parse_type(
                 }
             }
         }
+        Type::ImplTrait(it) => {
+            if let Some(item_ty) = extract_iterator_item_bound(&it.bounds)? {
+                return Ok(TypeRef::Iter(Box::new(parse_type(
+                    item_ty, self_type, ctx,
+                )?)));
+            }
+            Err(SchemaError::spanned(
+                ty,
+                "impl Trait in #[scarf::bridge] only supports `impl Iterator<Item = T>`",
+            ))
+        }
         _ => Err(SchemaError::spanned(
             ty,
             "unsupported Rust type in #[scarf::bridge]",
         )),
     }
+}
+
+fn extract_iterator_item_bound(
+    bounds: &syn::punctuated::Punctuated<TypeParamBound, syn::Token![+]>,
+) -> Result<Option<&Type>, SchemaError> {
+    for bound in bounds {
+        let TypeParamBound::Trait(tb) = bound else {
+            continue;
+        };
+        let Some(seg) = tb.path.segments.last() else {
+            continue;
+        };
+        if seg.ident != "Iterator" {
+            continue;
+        }
+        let PathArguments::AngleBracketed(ab) = &seg.arguments else {
+            return Err(SchemaError::spanned(
+                seg,
+                "Iterator requires `<Item = T>` associated type",
+            ));
+        };
+        for arg in &ab.args {
+            if let GenericArgument::AssocType(assoc) = arg
+                && assoc.ident == "Item"
+            {
+                return Ok(Some(&assoc.ty));
+            }
+        }
+        return Err(SchemaError::spanned(
+            seg,
+            "Iterator requires `<Item = T>` associated type",
+        ));
+    }
+    Ok(None)
 }
 
 fn parse_trait_object_name(to: &syn::TypeTraitObject) -> Result<String, SchemaError> {
@@ -815,5 +869,82 @@ mod tests {
         let b = parse_source_file_module(src, Some("beta")).unwrap();
         assert_eq!(b.module_name, "beta");
         assert_eq!(b.func_symbol(&b.functions[0]), "__scarf_beta_fn_two");
+    }
+
+    #[test]
+    fn parse_iter_and_stream_returns() {
+        let src = r#"
+            #[scarf::bridge]
+            pub mod streaming {
+                #[scarf(export)]
+                pub enum StreamErr {
+                    BadInput,
+                }
+
+                #[scarf(export)]
+                pub fn count_up(n: u32) -> impl Iterator<Item = u32> {
+                    0..n
+                }
+
+                #[scarf(export)]
+                pub fn boxed_words(s: String) -> Box<dyn Iterator<Item = String> + Send> {
+                    Box::new(std::iter::once(s))
+                }
+
+                #[scarf(export)]
+                pub fn fallible_iter(n: u32) -> impl Iterator<Item = Result<u32, StreamErr>> + Send + 'static {
+                    (0..n).map(Ok)
+                }
+
+                #[scarf(export)]
+                pub fn async_ticks(n: u32) -> scarf::Stream<u32> {
+                    todo!()
+                }
+
+                #[scarf(export)]
+                pub fn async_fallible(q: String) -> Stream<Result<String, StreamErr>> {
+                    todo!()
+                }
+            }
+        "#;
+        let schema = parse_source_file(src).unwrap();
+        assert_eq!(schema.functions.len(), 5);
+        assert!(schema.functions[0].is_sync_iter());
+        assert!(!schema.functions[0].takes_ctx());
+        assert!(schema.functions[1].is_sync_iter());
+        assert!(schema.functions[2].is_sync_iter());
+        assert!(schema.functions[3].is_async_stream());
+        assert!(schema.functions[3].takes_ctx());
+        assert!(schema.functions[4].is_async_stream());
+    }
+
+    #[test]
+    fn reject_invalid_stream_signatures() {
+        let async_stream = r#"
+            #[scarf::bridge]
+            pub mod bad {
+                #[scarf(export)]
+                pub async fn bad_async_stream() -> scarf::Stream<u32> { todo!() }
+            }
+        "#;
+        assert!(parse_source_file(async_stream).is_err());
+
+        let borrowed_param = r#"
+            #[scarf::bridge]
+            pub mod bad {
+                #[scarf(export)]
+                pub fn bad_borrowed(s: &str) -> impl Iterator<Item = u32> { std::iter::empty() }
+            }
+        "#;
+        assert!(parse_source_file(borrowed_param).is_err());
+
+        let unit_item = r#"
+            #[scarf::bridge]
+            pub mod bad {
+                #[scarf(export)]
+                pub fn bad_unit() -> impl Iterator<Item = ()> { std::iter::empty() }
+            }
+        "#;
+        assert!(parse_source_file(unit_item).is_err());
     }
 }

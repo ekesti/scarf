@@ -10,7 +10,7 @@ Every FFI declaration lives inside a `#[scarf::bridge]` Rust module. Below is ea
 | Attribute | Target | Generated Go shape |
 | --- | --- | --- |
 | `#[scarf::bridge]` | `pub mod <name>` | Package constants, `Library`, `Init`, `Open`, `SetDefaultOptions` |
-| `#[scarf(export)]` | `pub fn`, `pub async fn`, `pub enum`, `impl` methods | Exported Go function, `(ctx context.Context, ...)`, enum constants / sealed interface |
+| `#[scarf(export)]` | `pub fn`, `pub async fn`, `pub enum`, `impl` methods | Exported Go function, `(ctx context.Context, ...)`, `iter.Seq` / `iter.Seq2`, enum constants / sealed interface |
 | `#[scarf(pod)]` | `pub struct` (`Clone, Copy`) | Flat `structs.HostLayout` struct; zero-copy `[]Pod` slices |
 | `#[scarf(record)]` | `pub struct` | Wire-encoded Go struct with owned fields (`string`, `[]T`, `*T`) |
 | `#[scarf(object)]` | `pub struct` | Opaque `*Object` handle backed by `Arc<T>` with `Close()` |

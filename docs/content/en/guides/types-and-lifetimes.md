@@ -24,6 +24,8 @@ description = "Type mapping between Rust and Go, pod vs record structs, zero-cop
 | `&dyn Trait` / `Box<dyn Trait>` | Go `interface` | Borrowed (sync) or owned (thread-safe) callback handle |
 | `Result<T, E>` / `Result<(), E>` | `(T, error)` / `error` | Typed error `E` or `*scarf.PanicError` |
 | `#[scarf(export)] async fn` | `(ctx context.Context, ...) (T, error)` | Waker-bridged `Future` |
+| `impl Iterator<Item = T>` / `Box<dyn Iterator<Item = T> + Send>` | `iter.Seq[T]` (`iter.Seq2[T, error]` for `Result<T, E>`) | Lazy pull iterator; `break` drops Rust iterator immediately |
+| `scarf::Stream<T>` / `scarf::Stream<Result<T, E>>` | `(ctx context.Context, ...) iter.Seq2[T, error]` | Waker-bridged async stream; `break` or `ctx` cancel drops immediately |
 
 ## `#[scarf(pod)]` vs `#[scarf(record)]`
 

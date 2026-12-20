@@ -69,7 +69,7 @@ pub fn generate_bindings(
     ln!(out);
     ln!(out, "package {pkg}\n");
 
-    let uses_context = schema.all_functions().any(|f| f.is_async);
+    let uses_context = schema.all_functions().any(|f| f.takes_ctx());
     let uses_errors = schema.callbacks.iter().any(|cb| {
         cb.methods.iter().any(|m| {
             matches!(
@@ -81,13 +81,18 @@ pub fn generate_bindings(
     let uses_fmt = !schema.enums.is_empty()
         || !schema.callbacks.is_empty()
         || schema.all_functions().any(|f| {
-            matches!(&f.ret, TypeRef::Result(_, err) if !matches!(err.as_ref(), TypeRef::String))
+            matches!(
+                result_err_type(&f.ret),
+                Some(err) if !matches!(err, TypeRef::String)
+            )
         });
+    let uses_iter = schema.all_functions().any(|f| f.is_stream());
     let uses_math = schema.all_functions().any(|f| {
         f.params
             .iter()
             .any(|p| matches!(p.ty, TypeRef::Scalar(ScalarKind::F32 | ScalarKind::F64)))
             || (!f.is_async
+                && !f.is_stream()
                 && matches!(
                     f.return_kind(),
                     ReturnKind::Scalar(TypeRef::Scalar(ScalarKind::F32 | ScalarKind::F64))
@@ -114,6 +119,7 @@ pub fn generate_bindings(
         (uses_context, "context"),
         (uses_errors, "errors"),
         (uses_fmt, "fmt"),
+        (uses_iter, "iter"),
         (uses_math, "math"),
         (uses_keepalive, "runtime"),
         (uses_structs, "structs"),
@@ -837,6 +843,8 @@ fn emit_func(
 ) {
     if f.is_async {
         emit_async_func(out, f, receiver, unit_enums);
+    } else if f.is_stream() {
+        emit_stream_func(out, f, receiver, may_reenter, unit_enums);
     } else {
         emit_sync_func(out, f, receiver, may_reenter, unit_enums);
     }
@@ -845,11 +853,25 @@ fn emit_func(
     }
 }
 
+fn stream_parts(f: &FuncDef) -> (bool, &TypeRef, Option<&TypeRef>, bool) {
+    let (is_async_stream, item_ty) = match &f.ret {
+        TypeRef::Iter(inner) => (false, inner.as_ref()),
+        TypeRef::Stream(inner) => (true, inner.as_ref()),
+        _ => unreachable!("stream_parts called on non-stream function"),
+    };
+    let (ok_ty, err_ty) = match item_ty {
+        TypeRef::Result(ok, err) => (ok.as_ref(), Some(err.as_ref())),
+        other => (other, None),
+    };
+    let is_seq2 = is_async_stream || err_ty.is_some();
+    (is_async_stream, ok_ty, err_ty, is_seq2)
+}
+
 fn emit_pkg_func(out: &mut String, f: &FuncDef, unit_enums: &BTreeSet<String>) {
     let (_, _, method_name) = func_signature_parts(f, None);
     let mut param_decls = Vec::new();
     let mut call_args = Vec::new();
-    if f.is_async {
+    if f.takes_ctx() {
         param_decls.push("ctx context.Context".to_string());
         call_args.push("ctx".to_string());
     }
@@ -857,6 +879,45 @@ fn emit_pkg_func(out: &mut String, f: &FuncDef, unit_enums: &BTreeSet<String>) {
         let pname = go_param_name(&p.name);
         param_decls.push(format!("{pname} {}", go_type(&p.ty)));
         call_args.push(pname);
+    }
+
+    if f.is_stream() {
+        let (_, ok_ty, _, is_seq2) = stream_parts(f);
+        let ok_go = go_type(ok_ty);
+        if is_seq2 {
+            let zero_val = go_zero_expr(ok_ty, unit_enums);
+            ln!(
+                out,
+                "func {method_name}({}) iter.Seq2[{ok_go}, error] {{",
+                param_decls.join(", ")
+            );
+            ln!(out, "\treturn func(yield func({ok_go}, error) bool) {{");
+            ln!(out, "\t\tlib, err := loadDefault()");
+            ln!(out, "\t\tif err != nil {{");
+            ln!(out, "\t\t\tyield({zero_val}, err)");
+            ln!(out, "\t\t\treturn");
+            ln!(out, "\t\t}}");
+            ln!(
+                out,
+                "\t\tlib.{method_name}({})(yield)",
+                call_args.join(", ")
+            );
+            ln!(out, "\t}}");
+            ln!(out, "}}\n");
+        } else {
+            ln!(
+                out,
+                "func {method_name}({}) iter.Seq[{ok_go}] {{",
+                param_decls.join(", ")
+            );
+            ln!(
+                out,
+                "\treturn defaultLibrary().{method_name}({})",
+                call_args.join(", ")
+            );
+            ln!(out, "}}\n");
+        }
+        return;
     }
 
     let returns_err = f.is_async || matches!(&f.ret, TypeRef::Result(..));
@@ -940,15 +1001,18 @@ fn emit_borrow_handles(
     closed_stmt: &str,
     nil_stmt: &str,
     defer_release: bool,
+    indent: &str,
 ) -> Vec<String> {
     let mut releases = Vec::new();
     if f.has_self {
-        ln!(out, "\tselfRaw, ok := o.h.Borrow()");
-        ln!(out, "\tif !ok {{");
-        ln!(out, "\t\t{closed_stmt}");
-        ln!(out, "\t}}");
+        ln!(out, "{indent}selfRaw, ok := o.h.Borrow()");
+        ln!(out, "{indent}if !ok {{");
+        for line in closed_stmt.lines() {
+            ln!(out, "{indent}\t{line}");
+        }
+        ln!(out, "{indent}}}");
         if defer_release {
-            ln!(out, "\tdefer o.h.Release()");
+            ln!(out, "{indent}defer o.h.Release()");
         } else {
             releases.push("o.h.Release()".to_string());
         }
@@ -956,25 +1020,29 @@ fn emit_borrow_handles(
     for (i, p) in f.params.iter().enumerate() {
         if matches!(p.ty, TypeRef::ObjectRef(_)) {
             let pname = go_param_name(&p.name);
-            ln!(out, "\tif {pname} == nil {{");
+            ln!(out, "{indent}if {pname} == nil {{");
             if !defer_release {
                 for rel in &releases {
-                    ln!(out, "\t\t{rel}");
+                    ln!(out, "{indent}\t{rel}");
                 }
             }
-            ln!(out, "\t\t{nil_stmt}");
-            ln!(out, "\t}}");
-            ln!(out, "\tobjRaw{i}, ok{i} := {pname}.h.Borrow()");
-            ln!(out, "\tif !ok{i} {{");
+            for line in nil_stmt.lines() {
+                ln!(out, "{indent}\t{line}");
+            }
+            ln!(out, "{indent}}}");
+            ln!(out, "{indent}objRaw{i}, ok{i} := {pname}.h.Borrow()");
+            ln!(out, "{indent}if !ok{i} {{");
             if !defer_release {
                 for rel in &releases {
-                    ln!(out, "\t\t{rel}");
+                    ln!(out, "{indent}\t{rel}");
                 }
             }
-            ln!(out, "\t\t{closed_stmt}");
-            ln!(out, "\t}}");
+            for line in closed_stmt.lines() {
+                ln!(out, "{indent}\t{line}");
+            }
+            ln!(out, "{indent}}}");
             if defer_release {
-                ln!(out, "\tdefer {pname}.h.Release()");
+                ln!(out, "{indent}defer {pname}.h.Release()");
             } else {
                 releases.push(format!("{pname}.h.Release()"));
             }
@@ -983,13 +1051,13 @@ fn emit_borrow_handles(
     releases
 }
 
-fn emit_marshal_args(out: &mut String, f: &FuncDef) -> (usize, Vec<String>) {
+fn emit_marshal_args(out: &mut String, f: &FuncDef, indent: &str) -> (usize, Vec<String>) {
     let mut arg_idx = 0usize;
     let mut keep_alives = Vec::new();
     let mut deferred_unregisters = Vec::new();
 
     if f.has_self {
-        ln!(out, "\tframe.Args[{arg_idx}] = uintptr(selfRaw)");
+        ln!(out, "{indent}frame.Args[{arg_idx}] = uintptr(selfRaw)");
         arg_idx += 1;
     }
 
@@ -999,7 +1067,7 @@ fn emit_marshal_args(out: &mut String, f: &FuncDef) -> (usize, Vec<String>) {
             TypeRef::Scalar(k) => {
                 ln!(
                     out,
-                    "\tframe.Args[{arg_idx}] = {}",
+                    "{indent}frame.Args[{arg_idx}] = {}",
                     encode_go_scalar_to_uintptr(*k, &pname)
                 );
                 arg_idx += 1;
@@ -1007,9 +1075,13 @@ fn emit_marshal_args(out: &mut String, f: &FuncDef) -> (usize, Vec<String>) {
             TypeRef::StrRef => {
                 ln!(
                     out,
-                    "\tframe.Args[{arg_idx}] = scarf.Ptr(unsafe.Pointer(unsafe.StringData({pname})))"
+                    "{indent}frame.Args[{arg_idx}] = scarf.Ptr(unsafe.Pointer(unsafe.StringData({pname})))"
                 );
-                ln!(out, "\tframe.Args[{}] = uintptr(len({pname}))", arg_idx + 1);
+                ln!(
+                    out,
+                    "{indent}frame.Args[{}] = uintptr(len({pname}))",
+                    arg_idx + 1
+                );
                 keep_alives.push(pname);
                 arg_idx += 2;
             }
@@ -1019,27 +1091,31 @@ fn emit_marshal_args(out: &mut String, f: &FuncDef) -> (usize, Vec<String>) {
             | TypeRef::PodSliceMutRef(_) => {
                 ln!(
                     out,
-                    "\tframe.Args[{arg_idx}] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData({pname})))"
+                    "{indent}frame.Args[{arg_idx}] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData({pname})))"
                 );
-                ln!(out, "\tframe.Args[{}] = uintptr(len({pname}))", arg_idx + 1);
+                ln!(
+                    out,
+                    "{indent}frame.Args[{}] = uintptr(len({pname}))",
+                    arg_idx + 1
+                );
                 keep_alives.push(pname);
                 arg_idx += 2;
             }
             TypeRef::ObjectRef(_) => {
-                ln!(out, "\tframe.Args[{arg_idx}] = uintptr(objRaw{i})");
+                ln!(out, "{indent}frame.Args[{arg_idx}] = uintptr(objRaw{i})");
                 arg_idx += 1;
             }
             TypeRef::CallbackRef(cb_name) => {
                 let gn = to_pascal(cb_name);
-                ln!(out, "\tcbID{i} := register{gn}({pname})");
+                ln!(out, "{indent}cbID{i} := register{gn}({pname})");
                 deferred_unregisters.push(format!("defer scarf.UnregisterCallback(cbID{i})"));
-                ln!(out, "\tframe.Args[{arg_idx}] = uintptr(cbID{i})");
+                ln!(out, "{indent}frame.Args[{arg_idx}] = uintptr(cbID{i})");
                 arg_idx += 1;
             }
             TypeRef::CallbackOwned(cb_name) => {
                 let gn = to_pascal(cb_name);
-                ln!(out, "\tcbID{i} := register{gn}({pname})");
-                ln!(out, "\tframe.Args[{arg_idx}] = uintptr(cbID{i})");
+                ln!(out, "{indent}cbID{i} := register{gn}({pname})");
+                ln!(out, "{indent}frame.Args[{arg_idx}] = uintptr(cbID{i})");
                 arg_idx += 1;
             }
             _ => {}
@@ -1047,24 +1123,24 @@ fn emit_marshal_args(out: &mut String, f: &FuncDef) -> (usize, Vec<String>) {
     }
 
     for stmt in deferred_unregisters {
-        ln!(out, "\t{stmt}");
+        ln!(out, "{indent}{stmt}");
     }
 
     if f.has_wire_params() {
-        ln!(out, "\tw := &frame.Wire");
+        ln!(out, "{indent}w := &frame.Wire");
         for p in &f.params {
             if p.ty.is_wire_param() {
-                emit_wire_encode(out, &p.ty, &go_param_name(&p.name), "\t");
+                emit_wire_encode(out, &p.ty, &go_param_name(&p.name), indent);
             }
         }
-        ln!(out, "\twireBytes := w.Bytes()");
+        ln!(out, "{indent}wireBytes := w.Bytes()");
         ln!(
             out,
-            "\tframe.Args[{arg_idx}] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(wireBytes)))"
+            "{indent}frame.Args[{arg_idx}] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(wireBytes)))"
         );
         ln!(
             out,
-            "\tframe.Args[{}] = uintptr(len(wireBytes))",
+            "{indent}frame.Args[{}] = uintptr(len(wireBytes))",
             arg_idx + 1
         );
         keep_alives.push("wireBytes".to_string());
@@ -1106,12 +1182,12 @@ fn emit_sync_func(
             "panic(\"nil object handle\")".to_string(),
         ),
     };
-    let _ = emit_borrow_handles(out, f, &closed_stmt, &nil_stmt, true);
+    let _ = emit_borrow_handles(out, f, &closed_stmt, &nil_stmt, true, "\t");
 
     ln!(out, "\tframe := scarf.AcquireFrame()");
     ln!(out, "\tdefer scarf.ReleaseFrame(frame)");
 
-    let (mut arg_idx, keep_alives) = emit_marshal_args(out, f);
+    let (mut arg_idx, keep_alives) = emit_marshal_args(out, f, "\t");
     let sym_field = sym_field_name(f);
 
     if matches!(f.return_kind(), ReturnKind::Scalar(_)) {
@@ -1223,10 +1299,10 @@ fn emit_async_func(
     ln!(out, "\t}}");
 
     let closed_stmt = format!("return {zero_ret}scarf.ErrClosedHandle");
-    let releases = emit_borrow_handles(out, f, &closed_stmt, &closed_stmt, false);
+    let releases = emit_borrow_handles(out, f, &closed_stmt, &closed_stmt, false, "\t");
 
     ln!(out, "\tframe := scarf.AcquireFrame()");
-    let (mut arg_idx, keep_alives) = emit_marshal_args(out, f);
+    let (mut arg_idx, keep_alives) = emit_marshal_args(out, f, "\t");
 
     ln!(
         out,
@@ -1291,6 +1367,286 @@ fn emit_async_func(
     );
     ln!(out, "\t}}");
     ln!(out, "}}\n");
+}
+
+fn emit_stream_func(
+    out: &mut String,
+    f: &FuncDef,
+    receiver: Option<&ObjectDef>,
+    may_reenter: bool,
+    unit_enums: &BTreeSet<String>,
+) {
+    let (recv_decl, lib_expr, method_name) = func_signature_parts(f, receiver);
+    let (is_async_stream, ok_ty, err_ty, is_seq2) = stream_parts(f);
+    let ok_go = go_type(ok_ty);
+    let zero_val = go_zero_expr(ok_ty, unit_enums);
+
+    let mut param_decls = Vec::new();
+    if is_async_stream {
+        param_decls.push("ctx context.Context".to_string());
+    }
+    for p in &f.params {
+        param_decls.push(format!("{} {}", go_param_name(&p.name), go_type(&p.ty)));
+    }
+
+    let ret_decl = if is_seq2 {
+        format!("iter.Seq2[{ok_go}, error]")
+    } else {
+        format!("iter.Seq[{ok_go}]")
+    };
+    let yield_sig = if is_seq2 {
+        format!("func({ok_go}, error) bool")
+    } else {
+        format!("func({ok_go}) bool")
+    };
+
+    ln!(
+        out,
+        "func {recv_decl} {method_name}({}) {ret_decl} {{",
+        param_decls.join(", ")
+    );
+    ln!(out, "\treturn func(yield {yield_sig}) {{");
+
+    if is_async_stream {
+        ln!(out, "\t\tif err := ctx.Err(); err != nil {{");
+        ln!(out, "\t\t\tyield({zero_val}, err)");
+        ln!(out, "\t\t\treturn");
+        ln!(out, "\t\t}}");
+    }
+
+    let (closed_stmt, nil_stmt) = if is_seq2 {
+        let s = format!("yield({zero_val}, scarf.ErrClosedHandle)\nreturn");
+        (s.clone(), s)
+    } else {
+        (
+            "panic(\"object handle is closed\")".to_string(),
+            "panic(\"nil object handle\")".to_string(),
+        )
+    };
+    let releases = emit_borrow_handles(out, f, &closed_stmt, &nil_stmt, false, "\t\t");
+
+    ln!(out, "\t\tframe := scarf.AcquireFrame()");
+    let (mut arg_idx, keep_alives) = emit_marshal_args(out, f, "\t\t");
+
+    ln!(
+        out,
+        "\t\tframe.Args[{arg_idx}] = uintptr(unsafe.Pointer(&frame.Ret))"
+    );
+    arg_idx += 1;
+    ln!(
+        out,
+        "\t\tframe.Args[{arg_idx}] = uintptr(unsafe.Pointer(&frame.OutBuf))"
+    );
+    arg_idx += 1;
+
+    let sym_field = sym_field_name(f);
+    let call_fn = if may_reenter { "CallReenter" } else { "Call" };
+    ln!(
+        out,
+        "\t\tstartStatus := scarf.{call_fn}({lib_expr}.{sym_field}, frame.Args[:{arg_idx}])"
+    );
+    for v in &keep_alives {
+        ln!(out, "\t\truntime.KeepAlive({v})");
+    }
+    for rel in releases.into_iter().rev() {
+        ln!(out, "\t\t{rel}");
+    }
+    ln!(out, "\t\tstreamHandle := uint64(frame.Ret)");
+    ln!(out, "\t\tstartErrBuf := frame.OutBuf");
+    ln!(out, "\t\tscarf.ReleaseFrame(frame)");
+
+    ln!(out, "\t\tif startStatus == scarf.StatusPanic {{");
+    emit_stream_abort(
+        out,
+        "\t\t\t",
+        is_seq2,
+        &zero_val,
+        &format!("{lib_expr}.base.TakePanic(startErrBuf)"),
+    );
+    ln!(out, "\t\t}}");
+
+    if is_async_stream {
+        ln!(
+            out,
+            "\t\tstream := {lib_expr}.base.NewAsyncStream(streamHandle)"
+        );
+        ln!(out, "\t\tdefer stream.Close()");
+        ln!(out, "\t\tfor {{");
+        ln!(out, "\t\t\tstatus, outBuf, err := stream.Next(ctx)");
+        ln!(out, "\t\t\tif err != nil {{");
+        ln!(out, "\t\t\t\tyield({zero_val}, err)");
+        ln!(out, "\t\t\t\treturn");
+        ln!(out, "\t\t\t}}");
+    } else {
+        ln!(out, "\t\tdefer {lib_expr}.base.DropFuture(streamHandle)");
+        ln!(out, "\t\tfor {{");
+        ln!(
+            out,
+            "\t\t\tstatus, outBuf := {lib_expr}.base.PollSyncStream(streamHandle)"
+        );
+    }
+
+    let free_stmt = format!("{lib_expr}.base.FreeBuf(outBuf)");
+    ln!(out, "\t\t\tswitch status {{");
+    ln!(out, "\t\t\tcase scarf.StatusOK:");
+    emit_stream_ok_yield(out, ok_ty, &lib_expr, &zero_val, &free_stmt, is_seq2);
+    if let Some(et) = err_ty {
+        ln!(out, "\t\t\tcase scarf.StatusErr:");
+        emit_stream_err_yield(out, et, &zero_val, &free_stmt);
+    }
+    ln!(out, "\t\t\tcase scarf.StatusDone:");
+    ln!(out, "\t\t\t\treturn");
+    ln!(out, "\t\t\tcase scarf.StatusPanic:");
+    emit_stream_abort(
+        out,
+        "\t\t\t\t",
+        is_seq2,
+        &zero_val,
+        &format!("{lib_expr}.base.TakePanic(outBuf)"),
+    );
+    ln!(out, "\t\t\tdefault:");
+    ln!(out, "\t\t\t\t{free_stmt}");
+    emit_stream_abort(
+        out,
+        "\t\t\t\t",
+        is_seq2,
+        &zero_val,
+        "scarf.UnexpectedStatusError(status)",
+    );
+    ln!(out, "\t\t\t}}");
+    ln!(out, "\t\t}}");
+    ln!(out, "\t}}");
+    ln!(out, "}}\n");
+}
+
+fn emit_stream_abort(
+    out: &mut String,
+    indent: &str,
+    is_seq2: bool,
+    zero_val: &str,
+    err_expr: &str,
+) {
+    if is_seq2 {
+        ln!(out, "{indent}yield({zero_val}, {err_expr})");
+        ln!(out, "{indent}return");
+    } else {
+        ln!(out, "{indent}panic({err_expr})");
+    }
+}
+
+fn emit_stream_ok_yield(
+    out: &mut String,
+    ok_ty: &TypeRef,
+    lib_expr: &str,
+    zero_val: &str,
+    free_stmt: &str,
+    is_seq2: bool,
+) {
+    let yield_call = |expr: &str| {
+        if is_seq2 {
+            format!("yield({expr}, nil)")
+        } else {
+            format!("yield({expr})")
+        }
+    };
+    match ok_ty {
+        TypeRef::OwnedBytes => {
+            ln!(
+                out,
+                "\t\t\t\tif !{} {{",
+                yield_call(&format!("{lib_expr}.base.TakeOwnedBytes(outBuf)"))
+            );
+            ln!(out, "\t\t\t\t\treturn");
+            ln!(out, "\t\t\t\t}}");
+        }
+        TypeRef::Object(obj_name) => {
+            let oname = to_pascal(obj_name);
+            ln!(out, "\t\t\t\tr := scarf.NewWireReader(outBuf.Bytes())");
+            ln!(out, "\t\t\t\traw, decErr := r.ReadU64()");
+            ln!(out, "\t\t\t\t{free_stmt}");
+            ln!(out, "\t\t\t\tif decErr != nil {{");
+            emit_stream_abort(out, "\t\t\t\t\t", is_seq2, "nil", "decErr");
+            ln!(out, "\t\t\t\t}}");
+            ln!(
+                out,
+                "\t\t\t\tif !{} {{",
+                yield_call(&format!("new{oname}({lib_expr}, raw)"))
+            );
+            ln!(out, "\t\t\t\t\treturn");
+            ln!(out, "\t\t\t\t}}");
+        }
+        _ => {
+            ln!(out, "\t\t\t\tr := scarf.NewWireReader(outBuf.Bytes())");
+            ln!(out, "\t\t\t\tvar out {}", go_type(ok_ty));
+            ln!(out, "\t\t\t\tvar err error");
+            let fail = if is_seq2 {
+                DecodeFail::StreamYieldErr {
+                    zero: zero_val,
+                    free_stmt,
+                }
+            } else {
+                DecodeFail::StreamPanic { free_stmt }
+            };
+            emit_wire_decode(out, ok_ty, "out", "\t\t\t\t", fail);
+            ln!(out, "\t\t\t\t{free_stmt}");
+            ln!(out, "\t\t\t\tif !{} {{", yield_call("out"));
+            ln!(out, "\t\t\t\t\treturn");
+            ln!(out, "\t\t\t\t}}");
+        }
+    }
+}
+
+fn emit_stream_err_yield(out: &mut String, err_ty: &TypeRef, zero_val: &str, free_stmt: &str) {
+    ln!(out, "\t\t\t\tr := scarf.NewWireReader(outBuf.Bytes())");
+    match err_ty {
+        TypeRef::String => {
+            ln!(out, "\t\t\t\tmsg, decErr := r.ReadString()");
+            ln!(out, "\t\t\t\t{free_stmt}");
+            ln!(out, "\t\t\t\tif decErr != nil {{");
+            ln!(out, "\t\t\t\t\tyield({zero_val}, decErr)");
+            ln!(out, "\t\t\t\t\treturn");
+            ln!(out, "\t\t\t\t}}");
+            ln!(
+                out,
+                "\t\t\t\tif !yield({zero_val}, &scarf.RustError{{Message: msg}}) {{"
+            );
+            ln!(out, "\t\t\t\t\treturn");
+            ln!(out, "\t\t\t\t}}");
+        }
+        TypeRef::Pod(n) | TypeRef::Record(n) | TypeRef::Enum(n) => {
+            let gn = to_pascal(n);
+            ln!(out, "\t\t\t\te, decErr := decode{gn}(r)");
+            ln!(out, "\t\t\t\t{free_stmt}");
+            ln!(out, "\t\t\t\tif decErr != nil {{");
+            ln!(out, "\t\t\t\t\tyield({zero_val}, decErr)");
+            ln!(out, "\t\t\t\t\treturn");
+            ln!(out, "\t\t\t\t}}");
+            ln!(out, "\t\t\t\tif !yield({zero_val}, e) {{");
+            ln!(out, "\t\t\t\t\treturn");
+            ln!(out, "\t\t\t\t}}");
+        }
+        other => {
+            ln!(out, "\t\t\t\tvar e {}", go_type(other));
+            ln!(out, "\t\t\t\tvar err error");
+            emit_wire_decode(
+                out,
+                other,
+                "e",
+                "\t\t\t\t",
+                DecodeFail::StreamYieldErr {
+                    zero: zero_val,
+                    free_stmt,
+                },
+            );
+            ln!(out, "\t\t\t\t{free_stmt}");
+            ln!(
+                out,
+                "\t\t\t\tif !yield({zero_val}, &scarf.RustError{{Message: fmt.Sprint(e)}}) {{"
+            );
+            ln!(out, "\t\t\t\t\treturn");
+            ln!(out, "\t\t\t\t}}");
+        }
+    }
 }
 
 fn emit_ok_decode(
@@ -1398,6 +1754,8 @@ fn emit_wire_encode(out: &mut String, ty: &TypeRef, expr: &str, indent: &str) {
 enum DecodeFail<'a> {
     Return(&'a str),
     Panic,
+    StreamYieldErr { zero: &'a str, free_stmt: &'a str },
+    StreamPanic { free_stmt: &'a str },
 }
 
 impl DecodeFail<'_> {
@@ -1406,6 +1764,15 @@ impl DecodeFail<'_> {
         match self {
             Self::Return(prefix) => ln!(out, "{indent}\treturn {prefix}err"),
             Self::Panic => ln!(out, "{indent}\tpanic(err)"),
+            Self::StreamYieldErr { zero, free_stmt } => {
+                ln!(out, "{indent}\t{free_stmt}");
+                ln!(out, "{indent}\tyield({zero}, err)");
+                ln!(out, "{indent}\treturn");
+            }
+            Self::StreamPanic { free_stmt } => {
+                ln!(out, "{indent}\t{free_stmt}");
+                ln!(out, "{indent}\tpanic(err)");
+            }
         }
         ln!(out, "{indent}}}");
     }
@@ -1559,7 +1926,9 @@ fn go_type(ty: &TypeRef) -> String {
         | TypeRef::CallbackRef(n)
         | TypeRef::CallbackOwned(n) => to_pascal(n),
         TypeRef::Object(n) | TypeRef::ObjectRef(n) => format!("*{}", to_pascal(n)),
-        TypeRef::Result(..) => unreachable!("Result handled by go_return_decl"),
+        TypeRef::Result(..) | TypeRef::Iter(..) | TypeRef::Stream(..) => {
+            unreachable!("Result/Iter/Stream handled by function emitter")
+        }
     }
 }
 
@@ -1644,10 +2013,22 @@ fn go_param_name(s: &str) -> String {
         "type" | "func" | "map" | "chan" | "range" | "select" | "interface" | "struct"
         | "package" | "import" | "var" | "const" | "go" | "defer" | "return" | "len" | "cap"
         | "err" | "frame" | "w" | "r" | "l" | "o" | "ctx" | "res" | "outBuf" | "futHandle"
-        | "status" | "scarf" => {
+        | "status" | "scarf" | "yield" | "stream" | "streamHandle" | "startStatus"
+        | "startErrBuf" => {
             format!("{camel}Arg")
         }
         _ => camel,
+    }
+}
+
+fn result_err_type(ty: &TypeRef) -> Option<&TypeRef> {
+    match ty {
+        TypeRef::Result(_, err) => Some(err.as_ref()),
+        TypeRef::Iter(inner) | TypeRef::Stream(inner) => match inner.as_ref() {
+            TypeRef::Result(_, err) => Some(err.as_ref()),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1660,13 +2041,9 @@ fn collect_error_type_names(schema: &Schema) -> BTreeSet<String> {
             .flat_map(|c| c.methods.iter().map(|m| &m.ret)),
     );
     for ret in rets {
-        if let TypeRef::Result(_, err) = ret {
-            match err.as_ref() {
-                TypeRef::Pod(n) | TypeRef::Record(n) | TypeRef::Enum(n) => {
-                    set.insert(n.clone());
-                }
-                _ => {}
-            }
+        if let Some(TypeRef::Pod(n) | TypeRef::Record(n) | TypeRef::Enum(n)) = result_err_type(ret)
+        {
+            set.insert(n.clone());
         }
     }
     set

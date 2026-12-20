@@ -15,6 +15,7 @@ pub const STATUS_OK: usize = 0;
 pub const STATUS_ERR: usize = 1;
 pub const STATUS_PANIC: usize = 2;
 pub const STATUS_PENDING: usize = 3;
+pub const STATUS_DONE: usize = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

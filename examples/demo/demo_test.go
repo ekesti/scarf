@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"iter"
 	"math"
 	"os"
 	"path/filepath"
@@ -588,6 +589,319 @@ func TestPackageLevelDefaultAPI(t *testing.T) {
 	sum, err := ComputeAsync(context.Background(), 5, 0)
 	if err != nil || sum != 15 {
 		t.Fatalf("ComputeAsync = (%d, %v), want (15, nil)", sum, err)
+	}
+
+	var nums []uint32
+	for v := range CountUp(4) {
+		nums = append(nums, v)
+	}
+	if !reflect.DeepEqual(nums, []uint32{0, 1, 2, 3}) {
+		t.Fatalf("pkg CountUp = %v, want [0 1 2 3]", nums)
+	}
+
+	var streamed []uint32
+	for v, err := range StreamNumbers(context.Background(), 3, 0) {
+		if err != nil {
+			t.Fatalf("pkg StreamNumbers err: %v", err)
+		}
+		streamed = append(streamed, v)
+	}
+	if !reflect.DeepEqual(streamed, []uint32{0, 1, 2}) {
+		t.Fatalf("pkg StreamNumbers = %v, want [0 1 2]", streamed)
+	}
+}
+
+func TestSyncIterators(t *testing.T) {
+	lib := openDemo(t)
+	beforeCB := scarf.ActiveCallbackCount()
+
+	// 1. Lazy start: constructing an iter.Seq does not instantiate Rust state.
+	seq := lib.CountUp(5)
+	if active := lib.ActiveAsyncFutures(); active != 0 {
+		t.Fatalf("lazy CountUp started prematurely: active=%d", active)
+	}
+
+	// 2. Full iteration and re-iteration.
+	for pass := range 2 {
+		var got []uint32
+		for v := range seq {
+			got = append(got, v)
+		}
+		if !reflect.DeepEqual(got, []uint32{0, 1, 2, 3, 4}) {
+			t.Fatalf("CountUp pass %d = %v, want [0 1 2 3 4]", pass, got)
+		}
+		if active := lib.ActiveAsyncFutures(); active != 0 {
+			t.Fatalf("CountUp pass %d leaked iterator: active=%d", pass, active)
+		}
+	}
+
+	// 3. Early break drops Rust iterator immediately.
+	var partial []uint32
+	for v := range lib.CountUp(100) {
+		partial = append(partial, v)
+		if len(partial) == 3 {
+			break
+		}
+	}
+	if !reflect.DeepEqual(partial, []uint32{0, 1, 2}) {
+		t.Fatalf("partial CountUp = %v, want [0 1 2]", partial)
+	}
+	if active := lib.ActiveAsyncFutures(); active != 0 {
+		t.Fatalf("early break leaked Rust iterator: active=%d", active)
+	}
+
+	// 4. iter.Pull + stop() drops Rust iterator cleanly.
+	next, stop := iter.Pull(lib.CountUp(50))
+	v0, ok0 := next()
+	v1, ok1 := next()
+	if !ok0 || v0 != 0 || !ok1 || v1 != 1 {
+		t.Fatalf("iter.Pull = (%d,%v) (%d,%v)", v0, ok0, v1, ok1)
+	}
+	stop()
+	if active := lib.ActiveAsyncFutures(); active != 0 {
+		t.Fatalf("iter.Pull stop() leaked Rust iterator: active=%d", active)
+	}
+
+	// 5. Box<dyn Iterator<Item = String> + Send>.
+	var labels []string
+	for s := range lib.BoxedLabels("tag", 3) {
+		labels = append(labels, s)
+	}
+	if !reflect.DeepEqual(labels, []string{"tag-0", "tag-1", "tag-2"}) {
+		t.Fatalf("BoxedLabels = %v", labels)
+	}
+
+	// 6. Sync fallible iterator yielding both Ok and typed Err items.
+	var okVals []float64
+	var errCount int
+	for v, err := range lib.IterSafeDivs([]float64{10, -4, 8}, 2) {
+		if err != nil {
+			var neg MathErrorNegativeInput
+			if !errors.As(err, &neg) || neg.Value != -4 {
+				t.Fatalf("expected MathErrorNegativeInput{-4}, got %T (%v)", err, err)
+			}
+			errCount++
+			continue
+		}
+		okVals = append(okVals, v)
+	}
+	if !reflect.DeepEqual(okVals, []float64{5, 4}) || errCount != 1 {
+		t.Fatalf("IterSafeDivs ok=%v errCount=%d", okVals, errCount)
+	}
+
+	for _, err := range lib.IterSafeDivs([]float64{10, 20}, 0) {
+		var divZero MathErrorDivisionByZero
+		if !errors.As(err, &divZero) {
+			t.Fatalf("expected MathErrorDivisionByZero, got %T (%v)", err, err)
+		}
+		break
+	}
+
+	// 7. Zero-copy OwnedBytes chunk streaming.
+	chunkIdx := 0
+	for chunk := range lib.IterChunks(64, 4) {
+		raw := chunk.Bytes()
+		if len(raw) != 64 || raw[0] != byte(chunkIdx) || raw[63] != byte(chunkIdx) {
+			chunk.Close()
+			t.Fatalf("chunk %d unexpected content len=%d", chunkIdx, len(raw))
+		}
+		chunk.Close()
+		chunkIdx++
+	}
+	if chunkIdx != 4 {
+		t.Fatalf("IterChunks count = %d, want 4", chunkIdx)
+	}
+
+	// 8. Object method returning iter.Seq + closed handle check.
+	c := lib.NewCounter(10)
+	var steps []int64
+	for v := range c.Steps(4) {
+		steps = append(steps, v)
+	}
+	if !reflect.DeepEqual(steps, []int64{10, 11, 12, 13}) {
+		t.Fatalf("Counter.Steps = %v, want [10 11 12 13]", steps)
+	}
+	c.Close()
+	func() {
+		defer func() {
+			if rec := recover(); rec == nil {
+				t.Fatal("expected panic iterating closed Counter.Steps")
+			}
+		}()
+		for range c.Steps(2) {
+		}
+	}()
+
+	// 9. Panic mid-stream on iter.Seq propagates as *scarf.PanicError.
+	var seen []uint32
+	var caught *scarf.PanicError
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				caught, _ = rec.(*scarf.PanicError)
+			}
+		}()
+		for v := range lib.IterPanic(2) {
+			seen = append(seen, v)
+		}
+	}()
+	if !reflect.DeepEqual(seen, []uint32{0, 1}) {
+		t.Fatalf("IterPanic seen = %v, want [0 1]", seen)
+	}
+	if caught == nil || !bytes.Contains([]byte(caught.Message), []byte("iter boom at 2")) {
+		t.Fatalf("expected PanicError('iter boom at 2'), got %v", caught)
+	}
+
+	if afterCB := scarf.ActiveCallbackCount(); afterCB != beforeCB {
+		t.Fatalf("sync iter leaked callbacks: before=%d after=%d", beforeCB, afterCB)
+	}
+}
+
+func TestAsyncStreams(t *testing.T) {
+	lib := openDemo(t)
+	beforeCB := scarf.ActiveCallbackCount()
+
+	// 1. Full async stream with real timer wakes.
+	var got []uint32
+	for v, err := range lib.StreamNumbers(context.Background(), 5, 2) {
+		if err != nil {
+			t.Fatalf("StreamNumbers err: %v", err)
+		}
+		got = append(got, v)
+	}
+	if !reflect.DeepEqual(got, []uint32{0, 1, 2, 3, 4}) {
+		t.Fatalf("StreamNumbers = %v, want [0 1 2 3 4]", got)
+	}
+	if active := lib.ActiveAsyncFutures(); active != 0 {
+		t.Fatalf("StreamNumbers leaked stream: active=%d", active)
+	}
+
+	// 2. Early break drops Rust Stream immediately.
+	var partial []uint32
+	for v, err := range lib.StreamNumbers(context.Background(), 100, 2) {
+		if err != nil {
+			t.Fatalf("partial StreamNumbers err: %v", err)
+		}
+		partial = append(partial, v)
+		if len(partial) == 2 {
+			break
+		}
+	}
+	if !reflect.DeepEqual(partial, []uint32{0, 1}) {
+		t.Fatalf("partial StreamNumbers = %v, want [0 1]", partial)
+	}
+	if active := lib.ActiveAsyncFutures(); active != 0 {
+		t.Fatalf("early break leaked async stream: active=%d", active)
+	}
+
+	// 3. Pre-canceled context yields ctx.Err() without starting Rust work.
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	var preErr error
+	for _, err := range lib.StreamNumbers(preCtx, 10, 5) {
+		preErr = err
+	}
+	if !errors.Is(preErr, context.Canceled) {
+		t.Fatalf("pre-canceled stream err = %v, want context.Canceled", preErr)
+	}
+	if active := lib.ActiveAsyncFutures(); active != 0 {
+		t.Fatalf("pre-canceled stream leaked: active=%d", active)
+	}
+
+	// 4. Mid-stream timeout cancels and drops Rust Stream immediately.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	var timeoutErr error
+	for _, err := range lib.StreamNumbers(ctx, 200, 10) {
+		if err != nil {
+			timeoutErr = err
+			break
+		}
+	}
+	if !errors.Is(timeoutErr, context.DeadlineExceeded) {
+		t.Fatalf("mid-stream timeout err = %v, want DeadlineExceeded", timeoutErr)
+	}
+	if active := lib.ActiveAsyncFutures(); active != 0 {
+		t.Fatalf("timed-out stream leaked: active=%d", active)
+	}
+
+	// 5. iter.Pull2 + stop() drops Rust Stream cleanly.
+	next, stop := iter.Pull2(lib.StreamNumbers(context.Background(), 50, 1))
+	a0, err0, ok0 := next()
+	a1, err1, ok1 := next()
+	if !ok0 || err0 != nil || a0 != 0 || !ok1 || err1 != nil || a1 != 1 {
+		t.Fatalf("iter.Pull2 = (%d,%v,%v) (%d,%v,%v)", a0, err0, ok0, a1, err1, ok1)
+	}
+	stop()
+	if active := lib.ActiveAsyncFutures(); active != 0 {
+		t.Fatalf("iter.Pull2 stop() leaked stream: active=%d", active)
+	}
+
+	// 6. Async stream yielding Result<String, MathError>.
+	var items []string
+	var sawDivZero bool
+	for v, err := range lib.StreamResults(context.Background(), 4, 2, 1) {
+		if err != nil {
+			var dz MathErrorDivisionByZero
+			if !errors.As(err, &dz) {
+				t.Fatalf("expected MathErrorDivisionByZero, got %T (%v)", err, err)
+			}
+			sawDivZero = true
+			continue
+		}
+		items = append(items, v)
+	}
+	if !sawDivZero || !reflect.DeepEqual(items, []string{"item-0", "item-1", "item-3"}) {
+		t.Fatalf("StreamResults items=%v sawDivZero=%v", items, sawDivZero)
+	}
+
+	// 7. Object method returning async Stream + closed handle yields ErrClosedHandle.
+	c := lib.NewCounter(20)
+	var counts []int64
+	for v, err := range c.StreamCounts(context.Background(), 4, 1) {
+		if err != nil {
+			t.Fatalf("Counter.StreamCounts err: %v", err)
+		}
+		counts = append(counts, v)
+		if len(counts) == 1 {
+			// Closing Counter mid-stream is safe because the stream already owns its state.
+			c.Close()
+		}
+	}
+	if !reflect.DeepEqual(counts, []int64{20, 21, 22, 23}) {
+		t.Fatalf("Counter.StreamCounts = %v, want [20 21 22 23]", counts)
+	}
+	var closedErr error
+	for _, err := range c.StreamCounts(context.Background(), 2, 0) {
+		closedErr = err
+	}
+	if !errors.Is(closedErr, scarf.ErrClosedHandle) {
+		t.Fatalf("closed Counter.StreamCounts err = %v, want ErrClosedHandle", closedErr)
+	}
+
+	// 8. Panic mid-stream yields *scarf.PanicError and terminates cleanly.
+	var panicSeen []uint32
+	var panicErr error
+	for v, err := range lib.StreamPanic(context.Background(), 2) {
+		if err != nil {
+			panicErr = err
+			break
+		}
+		panicSeen = append(panicSeen, v)
+	}
+	if !reflect.DeepEqual(panicSeen, []uint32{0, 1}) {
+		t.Fatalf("StreamPanic seen = %v, want [0 1]", panicSeen)
+	}
+	var pe *scarf.PanicError
+	if !errors.As(panicErr, &pe) || !bytes.Contains([]byte(pe.Message), []byte("stream boom at 2")) {
+		t.Fatalf("expected PanicError('stream boom at 2'), got %T (%v)", panicErr, panicErr)
+	}
+
+	if active := lib.ActiveAsyncFutures(); active != 0 {
+		t.Fatalf("async streams leaked: active=%d", active)
+	}
+	if afterCB := scarf.ActiveCallbackCount(); afterCB != beforeCB {
+		t.Fatalf("async streams leaked callbacks: before=%d after=%d", beforeCB, afterCB)
 	}
 }
 

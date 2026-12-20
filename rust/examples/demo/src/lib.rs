@@ -166,6 +166,26 @@ pub mod demo {
             sleep_ms(delay_ms).await;
             self.add(delta)
         }
+
+        #[scarf(export)]
+        pub fn steps(&self, count: u32) -> impl Iterator<Item = i64> + Send + 'static {
+            let start = self.get();
+            (0..i64::from(count)).map(move |i| start + i)
+        }
+
+        #[scarf(export)]
+        pub fn stream_counts(&self, count: u32, delay_ms: u64) -> scarf::Stream<i64> {
+            let start = self.get();
+            scarf::stream(move |tx| async move {
+                let _guard = ActiveGuard::new();
+                for i in 0..i64::from(count) {
+                    if delay_ms > 0 {
+                        sleep_ms(delay_ms).await;
+                    }
+                    tx.send(start + i).await;
+                }
+            })
+        }
     }
 
     #[scarf(export)]
@@ -363,6 +383,90 @@ pub mod demo {
     pub async fn async_panic(msg: String) -> Result<u32, String> {
         sleep_ms(1).await;
         panic!("async boom: {msg}");
+    }
+
+    #[scarf(export)]
+    pub fn count_up(n: u32) -> impl Iterator<Item = u32> + Send + 'static {
+        let guard = ActiveGuard::new();
+        (0..n).inspect(move |_| {
+            let _keep = &guard;
+        })
+    }
+
+    #[scarf(export)]
+    pub fn boxed_labels(prefix: String, n: u32) -> Box<dyn Iterator<Item = String> + Send> {
+        Box::new((0..n).map(move |i| format!("{prefix}-{i}")))
+    }
+
+    #[scarf(export)]
+    pub fn iter_safe_divs(
+        numerators: Vec<f64>,
+        divisor: f64,
+    ) -> impl Iterator<Item = Result<f64, MathError>> + Send + 'static {
+        numerators.into_iter().map(move |a| safe_div(a, divisor))
+    }
+
+    #[scarf(export)]
+    pub fn iter_chunks(
+        chunk_len: usize,
+        count: u32,
+    ) -> impl Iterator<Item = OwnedBytes> + Send + 'static {
+        (0..count).map(move |idx| {
+            let fill = (idx % 251) as u8;
+            OwnedBytes::new(vec![fill; chunk_len])
+        })
+    }
+
+    #[scarf(export)]
+    pub fn iter_panic(panic_at: u32) -> impl Iterator<Item = u32> + Send + 'static {
+        (0..).inspect(move |&i| {
+            assert!(i != panic_at, "iter boom at {i}");
+        })
+    }
+
+    #[scarf(export)]
+    pub fn stream_numbers(count: u32, delay_ms: u64) -> scarf::Stream<u32> {
+        scarf::stream(move |tx| async move {
+            let _guard = ActiveGuard::new();
+            for i in 0..count {
+                if delay_ms > 0 {
+                    sleep_ms(delay_ms).await;
+                }
+                tx.send(i).await;
+            }
+        })
+    }
+
+    #[scarf(export)]
+    pub fn stream_results(
+        count: u32,
+        fail_at: u32,
+        delay_ms: u64,
+    ) -> scarf::Stream<Result<String, MathError>> {
+        scarf::stream(move |tx| async move {
+            let _guard = ActiveGuard::new();
+            for i in 0..count {
+                if delay_ms > 0 {
+                    sleep_ms(delay_ms).await;
+                }
+                if i == fail_at {
+                    tx.send(Err(MathError::DivisionByZero)).await;
+                } else {
+                    tx.send(Ok(format!("item-{i}"))).await;
+                }
+            }
+        })
+    }
+
+    #[scarf(export)]
+    pub fn stream_panic(panic_at: u32) -> scarf::Stream<u32> {
+        scarf::stream(move |tx| async move {
+            let _guard = ActiveGuard::new();
+            for i in 0.. {
+                assert!(i != panic_at, "stream boom at {i}");
+                tx.send(i).await;
+            }
+        })
     }
 }
 

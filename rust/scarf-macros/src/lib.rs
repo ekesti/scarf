@@ -676,8 +676,8 @@ fn gen_func_export(schema: &Schema, f: &FuncDef) -> TokenStream2 {
     let sym = format_ident!("{}", schema.func_symbol(f));
     let mut prep = prepare_call(f);
 
-    if f.is_async {
-        return finish_async_export(f, &sym, &mut prep);
+    if f.is_async || f.is_stream() {
+        return finish_handle_export(f, &sym, &mut prep);
     }
 
     let invoke = &prep.invoke;
@@ -787,12 +787,45 @@ fn gen_func_export(schema: &Schema, f: &FuncDef) -> TokenStream2 {
     }
 }
 
-fn finish_async_export(f: &FuncDef, sym: &syn::Ident, prep: &mut PreparedCall) -> TokenStream2 {
+fn finish_handle_export(f: &FuncDef, sym: &syn::Ident, prep: &mut PreparedCall) -> TokenStream2 {
     prep.c_params.push(quote!(__scarf_out_handle: *mut usize));
     prep.c_params
         .push(quote!(__scarf_out_err: *mut ::scarf::__private::ScarfBuf));
 
-    let future_body = encode_async_result(&f.ret, &prep.invoke);
+    let invoke = &prep.invoke;
+    let create_handle = if f.is_async {
+        let encoded = encode_future_result(&f.ret, &quote!(__scarf_res));
+        quote! {
+            let __scarf_fut = async move {
+                let __scarf_res = #invoke.await;
+                #encoded
+            };
+            ::scarf::__private::future::into_future_handle(__scarf_fut)
+        }
+    } else {
+        match &f.ret {
+            TypeRef::Iter(item_ty) => {
+                let encode_item = encode_future_result(item_ty, &quote!(__scarf_item));
+                quote! {
+                    let __scarf_iter = #invoke;
+                    ::scarf::__private::future::into_iter_handle(__scarf_iter, |__scarf_item| {
+                        #encode_item
+                    })
+                }
+            }
+            TypeRef::Stream(item_ty) => {
+                let encode_item = encode_future_result(item_ty, &quote!(__scarf_item));
+                quote! {
+                    let __scarf_stream = ::scarf::__private::future::with_runtime(|| #invoke);
+                    ::scarf::__private::future::into_stream_handle(__scarf_stream, |__scarf_item| {
+                        #encode_item
+                    })
+                }
+            }
+            _ => unreachable!("finish_handle_export called on non-async/non-stream function"),
+        }
+    };
+
     let c_params = &prep.c_params;
     let prep_stmts = &prep.prep_stmts;
 
@@ -802,10 +835,7 @@ fn finish_async_export(f: &FuncDef, sym: &syn::Ident, prep: &mut PreparedCall) -
             unsafe {
                 ::scarf::__private::catch_ffi(__scarf_out_err, || {
                     #(#prep_stmts)*
-                    let __scarf_fut = async move {
-                        #future_body
-                    };
-                    let __scarf_handle = ::scarf::__private::future::into_future_handle(__scarf_fut);
+                    let __scarf_handle = { #create_handle };
                     if !__scarf_out_handle.is_null() {
                         unsafe { *__scarf_out_handle = __scarf_handle; }
                     }
@@ -827,24 +857,21 @@ fn encode_async_ok_value(ty: &TypeRef, val: &TokenStream2) -> TokenStream2 {
     }
 }
 
-fn encode_async_result(ret: &TypeRef, invoke: &TokenStream2) -> TokenStream2 {
-    match ret {
+fn encode_future_result(ty: &TypeRef, val: &TokenStream2) -> TokenStream2 {
+    match ty {
         TypeRef::Result(ok_ty, _) => {
             let ok_bytes = encode_async_ok_value(ok_ty, &quote!(__scarf_ok));
             let err_bytes = encode_wire_vec(&quote!(__scarf_err));
             quote! {
-                match #invoke.await {
+                match #val {
                     Ok(__scarf_ok) => ::scarf::__private::future::FutureResult::ok(#ok_bytes),
                     Err(__scarf_err) => ::scarf::__private::future::FutureResult::err(#err_bytes),
                 }
             }
         }
         other => {
-            let ok_bytes = encode_async_ok_value(other, &quote!(__scarf_res));
-            quote! {
-                let __scarf_res = #invoke.await;
-                ::scarf::__private::future::FutureResult::ok(#ok_bytes)
-            }
+            let ok_bytes = encode_async_ok_value(other, val);
+            quote!(::scarf::__private::future::FutureResult::ok(#ok_bytes))
         }
     }
 }

@@ -84,7 +84,7 @@ Need ready-to-use `CGO_ENABLED=0` packages? Check [`zerocgo`](https://github.com
 ::
 ::card{title="Callbacks" href="/guides/callbacks" badge="Traits" description="Implement Rust traits in Go with borrowed &dyn or thread-safe Box<dyn> handles."}
 ::
-::card{title="Async" href="/guides/async" badge="Async" description="Bridge async fn and object async methods to context.Context with drop cancellation."}
+::card{title="Async and Streaming" href="/guides/async" badge="Async" description="Bridge async fn, Rust iterators, and scarf::Stream to context.Context and iter.Seq with drop cancellation."}
 ::
 ::card{title="Loading" href="/guides/loading-and-verification" badge="Runtime" description="Init vs Open, SHA-256 verification, embedded memfd loading, and ABI layout checks."}
 ::

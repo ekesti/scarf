@@ -143,6 +143,22 @@ pub struct FuncDef {
 }
 
 impl FuncDef {
+    pub fn is_sync_iter(&self) -> bool {
+        matches!(self.ret, TypeRef::Iter(_))
+    }
+
+    pub fn is_async_stream(&self) -> bool {
+        matches!(self.ret, TypeRef::Stream(_))
+    }
+
+    pub fn is_stream(&self) -> bool {
+        self.is_sync_iter() || self.is_async_stream()
+    }
+
+    pub fn takes_ctx(&self) -> bool {
+        self.is_async || self.is_async_stream()
+    }
+
     pub fn has_wire_params(&self) -> bool {
         self.params.iter().any(|p| p.ty.is_wire_param())
     }
@@ -165,8 +181,8 @@ impl FuncDef {
         if self.has_wire_params() {
             n += 2; // wire_ptr, wire_len
         }
-        if self.is_async {
-            // out_future_handle, out_err
+        if self.is_async || self.is_stream() {
+            // out_handle, out_err
             n += 2;
         } else {
             n += match self.return_kind() {
@@ -248,6 +264,8 @@ pub enum TypeRef {
     CallbackRef(String),
     CallbackOwned(String),
     Result(Box<Self>, Box<Self>),
+    Iter(Box<Self>),
+    Stream(Box<Self>),
 }
 
 impl TypeRef {
@@ -308,6 +326,8 @@ impl TypeRef {
             Self::Result(ok, err) => {
                 format!("Result<{},{}>", ok.canonical_name(), err.canonical_name())
             }
+            Self::Iter(t) => format!("Iter<{}>", t.canonical_name()),
+            Self::Stream(t) => format!("Stream<{}>", t.canonical_name()),
         }
     }
 }
@@ -490,11 +510,18 @@ pub(crate) fn validate_with_spans(
             ))
             .with_span(fspan));
         }
+        if f.is_async && f.is_stream() {
+            return Err(SchemaError::new(format!(
+                "stream function {} must not be marked async; return scarf::Stream<T> from a regular fn",
+                f.name
+            ))
+            .with_span(fspan));
+        }
         for p in &f.params {
             let pkey = format!("{sym}::{}", p.name);
             let pspan = span_for(&pkey).or(fspan);
-            if f.is_async {
-                validate_async_param_type(
+            if f.is_async || f.is_stream() {
+                validate_owned_param_type(
                     &p.ty,
                     schema,
                     &format!("param {} of {}", p.name, f.name),
@@ -573,7 +600,7 @@ fn validate_param_type(ty: &TypeRef, schema: &Schema, ctx: &str) -> Result<(), S
     }
 }
 
-fn validate_async_param_type(ty: &TypeRef, schema: &Schema, ctx: &str) -> Result<(), SchemaError> {
+fn validate_owned_param_type(ty: &TypeRef, schema: &Schema, ctx: &str) -> Result<(), SchemaError> {
     match ty {
         TypeRef::ObjectRef(n) if schema.is_object(n) => Ok(()),
         TypeRef::CallbackOwned(n) if schema.is_callback(n) => Ok(()),
@@ -583,7 +610,7 @@ fn validate_async_param_type(ty: &TypeRef, schema: &Schema, ctx: &str) -> Result
         | TypeRef::PodSliceRef(_)
         | TypeRef::PodSliceMutRef(_)
         | TypeRef::CallbackRef(_) => Err(SchemaError::new(format!(
-            "borrowed type {} in {ctx} is not allowed in async fn (use owned String/Vec/Box<dyn ...>)",
+            "borrowed type {} in {ctx} is not allowed in async fn or stream (use owned String/Vec/Box<dyn ...>)",
             ty.canonical_name()
         ))),
         other => validate_value_type(other, schema, ctx),
@@ -634,8 +661,26 @@ fn validate_return_type(ty: &TypeRef, schema: &Schema, ctx: &str) -> Result<(), 
             validate_result_ok_type(ok, schema, ctx)?;
             validate_value_type(err, schema, ctx)
         }
+        TypeRef::Iter(item) | TypeRef::Stream(item) => validate_stream_item_type(item, schema, ctx),
         other => validate_value_type(other, schema, ctx),
     }
+}
+
+fn validate_stream_item_type(ty: &TypeRef, schema: &Schema, ctx: &str) -> Result<(), SchemaError> {
+    let ok = match ty {
+        TypeRef::Result(ok, err) => {
+            validate_value_type(err, schema, ctx)?;
+            ok.as_ref()
+        }
+        other => other,
+    };
+    if matches!(ok, TypeRef::Unit) {
+        return Err(SchemaError::new(format!(
+            "stream item type in {ctx} cannot be ()"
+        )));
+    }
+
+    validate_result_ok_type(ok, schema, ctx)
 }
 
 fn validate_result_ok_type(ty: &TypeRef, schema: &Schema, ctx: &str) -> Result<(), SchemaError> {

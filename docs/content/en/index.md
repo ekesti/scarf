@@ -193,7 +193,7 @@ items = [
   { icon = "rocket", title = "Quick Start", text = "Build a Rust cdylib, run scarf gen, and call it with CGO_ENABLED=0.", to = "/guides/quickstart" },
   { icon = "layers", title = "Types and Lifetimes", text = "POD structs, records, OwnedBytes, Arc objects, enums, and panic safety.", to = "/guides/types-and-lifetimes" },
   { icon = "reload", title = "Callbacks", text = "Implement Rust Send + Sync traits with Go interfaces via &dyn or Box<dyn>.", to = "/guides/callbacks" },
-  { icon = "timer", title = "Async", text = "Bridge Rust async fn to context.Context with Waker channels and Tokio.", to = "/guides/async" },
+  { icon = "timer", title = "Async and Streaming", text = "Bridge async fn, Rust iterators, and scarf::Stream to context.Context and iter.Seq.", to = "/guides/async" },
   { icon = "shield", title = "Loading", text = "Library resolution, Linux memfd loading, SHA-256, and ABI checks.", to = "/guides/loading-and-verification" },
   { icon = "package", title = "Packaging", text = "Zero-setup go get releases, scarf bundle LTO merging, Android, and iOS.", to = "/guides/packaging-and-bundling" },
 ]

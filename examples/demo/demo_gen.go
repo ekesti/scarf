@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"runtime"
 	"structs"
@@ -21,7 +22,7 @@ const (
 	DefaultEnvVar           = "SCARF_DEMO_LIB"
 	DefaultModuleName       = "demo"
 	ExpectedProtocolVersion = uint32(1)
-	ExpectedSchemaHash      = uint64(0x3797bceeda3b0b32)
+	ExpectedSchemaHash      = uint64(0x08a3b8ab9a19642d)
 )
 
 type Vec2 struct {
@@ -378,11 +379,21 @@ type Library struct {
 	symFnComputeAsyncOwnedBytes  uintptr
 	symFnAsyncWithListener       uintptr
 	symFnAsyncPanic              uintptr
+	symFnCountUp                 uintptr
+	symFnBoxedLabels             uintptr
+	symFnIterSafeDivs            uintptr
+	symFnIterChunks              uintptr
+	symFnIterPanic               uintptr
+	symFnStreamNumbers           uintptr
+	symFnStreamResults           uintptr
+	symFnStreamPanic             uintptr
 	symCounterNew                uintptr
 	symCounterAdd                uintptr
 	symCounterGet                uintptr
 	symCounterMergeFrom          uintptr
 	symCounterAddAsync           uintptr
+	symCounterSteps              uintptr
+	symCounterStreamCounts       uintptr
 }
 
 var (
@@ -542,6 +553,38 @@ func Open(opts ...scarf.Option) (*Library, error) {
 		_ = base.Close()
 		return nil, err
 	}
+	if l.symFnCountUp, err = base.Sym("__scarf_demo_fn_count_up"); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	if l.symFnBoxedLabels, err = base.Sym("__scarf_demo_fn_boxed_labels"); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	if l.symFnIterSafeDivs, err = base.Sym("__scarf_demo_fn_iter_safe_divs"); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	if l.symFnIterChunks, err = base.Sym("__scarf_demo_fn_iter_chunks"); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	if l.symFnIterPanic, err = base.Sym("__scarf_demo_fn_iter_panic"); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	if l.symFnStreamNumbers, err = base.Sym("__scarf_demo_fn_stream_numbers"); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	if l.symFnStreamResults, err = base.Sym("__scarf_demo_fn_stream_results"); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	if l.symFnStreamPanic, err = base.Sym("__scarf_demo_fn_stream_panic"); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
 	if l.symCounterNew, err = base.Sym("__scarf_demo_method_Counter_new"); err != nil {
 		_ = base.Close()
 		return nil, err
@@ -559,6 +602,14 @@ func Open(opts ...scarf.Option) (*Library, error) {
 		return nil, err
 	}
 	if l.symCounterAddAsync, err = base.Sym("__scarf_demo_method_Counter_add_async"); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	if l.symCounterSteps, err = base.Sym("__scarf_demo_method_Counter_steps"); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	if l.symCounterStreamCounts, err = base.Sym("__scarf_demo_method_Counter_stream_counts"); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
@@ -703,6 +754,117 @@ func (o *Counter) AddAsync(ctx context.Context, delta int64, delayMs uint64) (in
 	default:
 		defer o.lib.base.FreeBuf(outBuf)
 		return 0, scarf.UnexpectedStatusError(status)
+	}
+}
+
+func (o *Counter) Steps(count uint32) iter.Seq[int64] {
+	return func(yield func(int64) bool) {
+		selfRaw, ok := o.h.Borrow()
+		if !ok {
+			panic("object handle is closed")
+		}
+		frame := scarf.AcquireFrame()
+		frame.Args[0] = uintptr(selfRaw)
+		frame.Args[1] = uintptr(count)
+		frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
+		frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
+		startStatus := scarf.CallReenter(o.lib.symCounterSteps, frame.Args[:4])
+		o.h.Release()
+		streamHandle := uint64(frame.Ret)
+		startErrBuf := frame.OutBuf
+		scarf.ReleaseFrame(frame)
+		if startStatus == scarf.StatusPanic {
+			panic(o.lib.base.TakePanic(startErrBuf))
+		}
+		defer o.lib.base.DropFuture(streamHandle)
+		for {
+			status, outBuf := o.lib.base.PollSyncStream(streamHandle)
+			switch status {
+			case scarf.StatusOK:
+				r := scarf.NewWireReader(outBuf.Bytes())
+				var out int64
+				var err error
+				out, err = r.ReadI64()
+				if err != nil {
+					o.lib.base.FreeBuf(outBuf)
+					panic(err)
+				}
+				o.lib.base.FreeBuf(outBuf)
+				if !yield(out) {
+					return
+				}
+			case scarf.StatusDone:
+				return
+			case scarf.StatusPanic:
+				panic(o.lib.base.TakePanic(outBuf))
+			default:
+				o.lib.base.FreeBuf(outBuf)
+				panic(scarf.UnexpectedStatusError(status))
+			}
+		}
+	}
+}
+
+func (o *Counter) StreamCounts(ctx context.Context, count uint32, delayMs uint64) iter.Seq2[int64, error] {
+	return func(yield func(int64, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(0, err)
+			return
+		}
+		selfRaw, ok := o.h.Borrow()
+		if !ok {
+			yield(0, scarf.ErrClosedHandle)
+			return
+		}
+		frame := scarf.AcquireFrame()
+		frame.Args[0] = uintptr(selfRaw)
+		frame.Args[1] = uintptr(count)
+		frame.Args[2] = uintptr(delayMs)
+		frame.Args[3] = uintptr(unsafe.Pointer(&frame.Ret))
+		frame.Args[4] = uintptr(unsafe.Pointer(&frame.OutBuf))
+		startStatus := scarf.CallReenter(o.lib.symCounterStreamCounts, frame.Args[:5])
+		o.h.Release()
+		streamHandle := uint64(frame.Ret)
+		startErrBuf := frame.OutBuf
+		scarf.ReleaseFrame(frame)
+		if startStatus == scarf.StatusPanic {
+			yield(0, o.lib.base.TakePanic(startErrBuf))
+			return
+		}
+		stream := o.lib.base.NewAsyncStream(streamHandle)
+		defer stream.Close()
+		for {
+			status, outBuf, err := stream.Next(ctx)
+			if err != nil {
+				yield(0, err)
+				return
+			}
+			switch status {
+			case scarf.StatusOK:
+				r := scarf.NewWireReader(outBuf.Bytes())
+				var out int64
+				var err error
+				out, err = r.ReadI64()
+				if err != nil {
+					o.lib.base.FreeBuf(outBuf)
+					yield(0, err)
+					return
+				}
+				o.lib.base.FreeBuf(outBuf)
+				if !yield(out, nil) {
+					return
+				}
+			case scarf.StatusDone:
+				return
+			case scarf.StatusPanic:
+				yield(0, o.lib.base.TakePanic(outBuf))
+				return
+			default:
+				o.lib.base.FreeBuf(outBuf)
+				yield(0, scarf.UnexpectedStatusError(status))
+				return
+			}
+		}
 	}
 }
 
@@ -1416,4 +1578,475 @@ func AsyncPanic(ctx context.Context, msg string) (uint32, error) {
 		return 0, err
 	}
 	return lib.AsyncPanic(ctx, msg)
+}
+
+func (l *Library) CountUp(n uint32) iter.Seq[uint32] {
+	return func(yield func(uint32) bool) {
+		frame := scarf.AcquireFrame()
+		frame.Args[0] = uintptr(n)
+		frame.Args[1] = uintptr(unsafe.Pointer(&frame.Ret))
+		frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
+		startStatus := scarf.CallReenter(l.symFnCountUp, frame.Args[:3])
+		streamHandle := uint64(frame.Ret)
+		startErrBuf := frame.OutBuf
+		scarf.ReleaseFrame(frame)
+		if startStatus == scarf.StatusPanic {
+			panic(l.base.TakePanic(startErrBuf))
+		}
+		defer l.base.DropFuture(streamHandle)
+		for {
+			status, outBuf := l.base.PollSyncStream(streamHandle)
+			switch status {
+			case scarf.StatusOK:
+				r := scarf.NewWireReader(outBuf.Bytes())
+				var out uint32
+				var err error
+				out, err = r.ReadU32()
+				if err != nil {
+					l.base.FreeBuf(outBuf)
+					panic(err)
+				}
+				l.base.FreeBuf(outBuf)
+				if !yield(out) {
+					return
+				}
+			case scarf.StatusDone:
+				return
+			case scarf.StatusPanic:
+				panic(l.base.TakePanic(outBuf))
+			default:
+				l.base.FreeBuf(outBuf)
+				panic(scarf.UnexpectedStatusError(status))
+			}
+		}
+	}
+}
+
+func CountUp(n uint32) iter.Seq[uint32] {
+	return defaultLibrary().CountUp(n)
+}
+
+func (l *Library) BoxedLabels(prefix string, n uint32) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		frame := scarf.AcquireFrame()
+		frame.Args[0] = uintptr(n)
+		w := &frame.Wire
+		w.WriteString(prefix)
+		wireBytes := w.Bytes()
+		frame.Args[1] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(wireBytes)))
+		frame.Args[2] = uintptr(len(wireBytes))
+		frame.Args[3] = uintptr(unsafe.Pointer(&frame.Ret))
+		frame.Args[4] = uintptr(unsafe.Pointer(&frame.OutBuf))
+		startStatus := scarf.CallReenter(l.symFnBoxedLabels, frame.Args[:5])
+		runtime.KeepAlive(wireBytes)
+		streamHandle := uint64(frame.Ret)
+		startErrBuf := frame.OutBuf
+		scarf.ReleaseFrame(frame)
+		if startStatus == scarf.StatusPanic {
+			panic(l.base.TakePanic(startErrBuf))
+		}
+		defer l.base.DropFuture(streamHandle)
+		for {
+			status, outBuf := l.base.PollSyncStream(streamHandle)
+			switch status {
+			case scarf.StatusOK:
+				r := scarf.NewWireReader(outBuf.Bytes())
+				var out string
+				var err error
+				out, err = r.ReadString()
+				if err != nil {
+					l.base.FreeBuf(outBuf)
+					panic(err)
+				}
+				l.base.FreeBuf(outBuf)
+				if !yield(out) {
+					return
+				}
+			case scarf.StatusDone:
+				return
+			case scarf.StatusPanic:
+				panic(l.base.TakePanic(outBuf))
+			default:
+				l.base.FreeBuf(outBuf)
+				panic(scarf.UnexpectedStatusError(status))
+			}
+		}
+	}
+}
+
+func BoxedLabels(prefix string, n uint32) iter.Seq[string] {
+	return defaultLibrary().BoxedLabels(prefix, n)
+}
+
+func (l *Library) IterSafeDivs(numerators []float64, divisor float64) iter.Seq2[float64, error] {
+	return func(yield func(float64, error) bool) {
+		frame := scarf.AcquireFrame()
+		frame.Args[0] = uintptr(math.Float64bits(divisor))
+		w := &frame.Wire
+		w.WriteU32(uint32(len(numerators)))
+		for _, item := range numerators {
+			w.WriteF64(item)
+		}
+		wireBytes := w.Bytes()
+		frame.Args[1] = scarf.Ptr(unsafe.Pointer(unsafe.SliceData(wireBytes)))
+		frame.Args[2] = uintptr(len(wireBytes))
+		frame.Args[3] = uintptr(unsafe.Pointer(&frame.Ret))
+		frame.Args[4] = uintptr(unsafe.Pointer(&frame.OutBuf))
+		startStatus := scarf.CallReenter(l.symFnIterSafeDivs, frame.Args[:5])
+		runtime.KeepAlive(wireBytes)
+		streamHandle := uint64(frame.Ret)
+		startErrBuf := frame.OutBuf
+		scarf.ReleaseFrame(frame)
+		if startStatus == scarf.StatusPanic {
+			yield(0, l.base.TakePanic(startErrBuf))
+			return
+		}
+		defer l.base.DropFuture(streamHandle)
+		for {
+			status, outBuf := l.base.PollSyncStream(streamHandle)
+			switch status {
+			case scarf.StatusOK:
+				r := scarf.NewWireReader(outBuf.Bytes())
+				var out float64
+				var err error
+				out, err = r.ReadF64()
+				if err != nil {
+					l.base.FreeBuf(outBuf)
+					yield(0, err)
+					return
+				}
+				l.base.FreeBuf(outBuf)
+				if !yield(out, nil) {
+					return
+				}
+			case scarf.StatusErr:
+				r := scarf.NewWireReader(outBuf.Bytes())
+				e, decErr := decodeMathError(r)
+				l.base.FreeBuf(outBuf)
+				if decErr != nil {
+					yield(0, decErr)
+					return
+				}
+				if !yield(0, e) {
+					return
+				}
+			case scarf.StatusDone:
+				return
+			case scarf.StatusPanic:
+				yield(0, l.base.TakePanic(outBuf))
+				return
+			default:
+				l.base.FreeBuf(outBuf)
+				yield(0, scarf.UnexpectedStatusError(status))
+				return
+			}
+		}
+	}
+}
+
+func IterSafeDivs(numerators []float64, divisor float64) iter.Seq2[float64, error] {
+	return func(yield func(float64, error) bool) {
+		lib, err := loadDefault()
+		if err != nil {
+			yield(0, err)
+			return
+		}
+		lib.IterSafeDivs(numerators, divisor)(yield)
+	}
+}
+
+func (l *Library) IterChunks(chunkLen uint, count uint32) iter.Seq[*scarf.OwnedBytes] {
+	return func(yield func(*scarf.OwnedBytes) bool) {
+		frame := scarf.AcquireFrame()
+		frame.Args[0] = uintptr(chunkLen)
+		frame.Args[1] = uintptr(count)
+		frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
+		frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
+		startStatus := scarf.CallReenter(l.symFnIterChunks, frame.Args[:4])
+		streamHandle := uint64(frame.Ret)
+		startErrBuf := frame.OutBuf
+		scarf.ReleaseFrame(frame)
+		if startStatus == scarf.StatusPanic {
+			panic(l.base.TakePanic(startErrBuf))
+		}
+		defer l.base.DropFuture(streamHandle)
+		for {
+			status, outBuf := l.base.PollSyncStream(streamHandle)
+			switch status {
+			case scarf.StatusOK:
+				if !yield(l.base.TakeOwnedBytes(outBuf)) {
+					return
+				}
+			case scarf.StatusDone:
+				return
+			case scarf.StatusPanic:
+				panic(l.base.TakePanic(outBuf))
+			default:
+				l.base.FreeBuf(outBuf)
+				panic(scarf.UnexpectedStatusError(status))
+			}
+		}
+	}
+}
+
+func IterChunks(chunkLen uint, count uint32) iter.Seq[*scarf.OwnedBytes] {
+	return defaultLibrary().IterChunks(chunkLen, count)
+}
+
+func (l *Library) IterPanic(panicAt uint32) iter.Seq[uint32] {
+	return func(yield func(uint32) bool) {
+		frame := scarf.AcquireFrame()
+		frame.Args[0] = uintptr(panicAt)
+		frame.Args[1] = uintptr(unsafe.Pointer(&frame.Ret))
+		frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
+		startStatus := scarf.CallReenter(l.symFnIterPanic, frame.Args[:3])
+		streamHandle := uint64(frame.Ret)
+		startErrBuf := frame.OutBuf
+		scarf.ReleaseFrame(frame)
+		if startStatus == scarf.StatusPanic {
+			panic(l.base.TakePanic(startErrBuf))
+		}
+		defer l.base.DropFuture(streamHandle)
+		for {
+			status, outBuf := l.base.PollSyncStream(streamHandle)
+			switch status {
+			case scarf.StatusOK:
+				r := scarf.NewWireReader(outBuf.Bytes())
+				var out uint32
+				var err error
+				out, err = r.ReadU32()
+				if err != nil {
+					l.base.FreeBuf(outBuf)
+					panic(err)
+				}
+				l.base.FreeBuf(outBuf)
+				if !yield(out) {
+					return
+				}
+			case scarf.StatusDone:
+				return
+			case scarf.StatusPanic:
+				panic(l.base.TakePanic(outBuf))
+			default:
+				l.base.FreeBuf(outBuf)
+				panic(scarf.UnexpectedStatusError(status))
+			}
+		}
+	}
+}
+
+func IterPanic(panicAt uint32) iter.Seq[uint32] {
+	return defaultLibrary().IterPanic(panicAt)
+}
+
+func (l *Library) StreamNumbers(ctx context.Context, count uint32, delayMs uint64) iter.Seq2[uint32, error] {
+	return func(yield func(uint32, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(0, err)
+			return
+		}
+		frame := scarf.AcquireFrame()
+		frame.Args[0] = uintptr(count)
+		frame.Args[1] = uintptr(delayMs)
+		frame.Args[2] = uintptr(unsafe.Pointer(&frame.Ret))
+		frame.Args[3] = uintptr(unsafe.Pointer(&frame.OutBuf))
+		startStatus := scarf.CallReenter(l.symFnStreamNumbers, frame.Args[:4])
+		streamHandle := uint64(frame.Ret)
+		startErrBuf := frame.OutBuf
+		scarf.ReleaseFrame(frame)
+		if startStatus == scarf.StatusPanic {
+			yield(0, l.base.TakePanic(startErrBuf))
+			return
+		}
+		stream := l.base.NewAsyncStream(streamHandle)
+		defer stream.Close()
+		for {
+			status, outBuf, err := stream.Next(ctx)
+			if err != nil {
+				yield(0, err)
+				return
+			}
+			switch status {
+			case scarf.StatusOK:
+				r := scarf.NewWireReader(outBuf.Bytes())
+				var out uint32
+				var err error
+				out, err = r.ReadU32()
+				if err != nil {
+					l.base.FreeBuf(outBuf)
+					yield(0, err)
+					return
+				}
+				l.base.FreeBuf(outBuf)
+				if !yield(out, nil) {
+					return
+				}
+			case scarf.StatusDone:
+				return
+			case scarf.StatusPanic:
+				yield(0, l.base.TakePanic(outBuf))
+				return
+			default:
+				l.base.FreeBuf(outBuf)
+				yield(0, scarf.UnexpectedStatusError(status))
+				return
+			}
+		}
+	}
+}
+
+func StreamNumbers(ctx context.Context, count uint32, delayMs uint64) iter.Seq2[uint32, error] {
+	return func(yield func(uint32, error) bool) {
+		lib, err := loadDefault()
+		if err != nil {
+			yield(0, err)
+			return
+		}
+		lib.StreamNumbers(ctx, count, delayMs)(yield)
+	}
+}
+
+func (l *Library) StreamResults(ctx context.Context, count uint32, failAt uint32, delayMs uint64) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield("", err)
+			return
+		}
+		frame := scarf.AcquireFrame()
+		frame.Args[0] = uintptr(count)
+		frame.Args[1] = uintptr(failAt)
+		frame.Args[2] = uintptr(delayMs)
+		frame.Args[3] = uintptr(unsafe.Pointer(&frame.Ret))
+		frame.Args[4] = uintptr(unsafe.Pointer(&frame.OutBuf))
+		startStatus := scarf.CallReenter(l.symFnStreamResults, frame.Args[:5])
+		streamHandle := uint64(frame.Ret)
+		startErrBuf := frame.OutBuf
+		scarf.ReleaseFrame(frame)
+		if startStatus == scarf.StatusPanic {
+			yield("", l.base.TakePanic(startErrBuf))
+			return
+		}
+		stream := l.base.NewAsyncStream(streamHandle)
+		defer stream.Close()
+		for {
+			status, outBuf, err := stream.Next(ctx)
+			if err != nil {
+				yield("", err)
+				return
+			}
+			switch status {
+			case scarf.StatusOK:
+				r := scarf.NewWireReader(outBuf.Bytes())
+				var out string
+				var err error
+				out, err = r.ReadString()
+				if err != nil {
+					l.base.FreeBuf(outBuf)
+					yield("", err)
+					return
+				}
+				l.base.FreeBuf(outBuf)
+				if !yield(out, nil) {
+					return
+				}
+			case scarf.StatusErr:
+				r := scarf.NewWireReader(outBuf.Bytes())
+				e, decErr := decodeMathError(r)
+				l.base.FreeBuf(outBuf)
+				if decErr != nil {
+					yield("", decErr)
+					return
+				}
+				if !yield("", e) {
+					return
+				}
+			case scarf.StatusDone:
+				return
+			case scarf.StatusPanic:
+				yield("", l.base.TakePanic(outBuf))
+				return
+			default:
+				l.base.FreeBuf(outBuf)
+				yield("", scarf.UnexpectedStatusError(status))
+				return
+			}
+		}
+	}
+}
+
+func StreamResults(ctx context.Context, count uint32, failAt uint32, delayMs uint64) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		lib, err := loadDefault()
+		if err != nil {
+			yield("", err)
+			return
+		}
+		lib.StreamResults(ctx, count, failAt, delayMs)(yield)
+	}
+}
+
+func (l *Library) StreamPanic(ctx context.Context, panicAt uint32) iter.Seq2[uint32, error] {
+	return func(yield func(uint32, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(0, err)
+			return
+		}
+		frame := scarf.AcquireFrame()
+		frame.Args[0] = uintptr(panicAt)
+		frame.Args[1] = uintptr(unsafe.Pointer(&frame.Ret))
+		frame.Args[2] = uintptr(unsafe.Pointer(&frame.OutBuf))
+		startStatus := scarf.CallReenter(l.symFnStreamPanic, frame.Args[:3])
+		streamHandle := uint64(frame.Ret)
+		startErrBuf := frame.OutBuf
+		scarf.ReleaseFrame(frame)
+		if startStatus == scarf.StatusPanic {
+			yield(0, l.base.TakePanic(startErrBuf))
+			return
+		}
+		stream := l.base.NewAsyncStream(streamHandle)
+		defer stream.Close()
+		for {
+			status, outBuf, err := stream.Next(ctx)
+			if err != nil {
+				yield(0, err)
+				return
+			}
+			switch status {
+			case scarf.StatusOK:
+				r := scarf.NewWireReader(outBuf.Bytes())
+				var out uint32
+				var err error
+				out, err = r.ReadU32()
+				if err != nil {
+					l.base.FreeBuf(outBuf)
+					yield(0, err)
+					return
+				}
+				l.base.FreeBuf(outBuf)
+				if !yield(out, nil) {
+					return
+				}
+			case scarf.StatusDone:
+				return
+			case scarf.StatusPanic:
+				yield(0, l.base.TakePanic(outBuf))
+				return
+			default:
+				l.base.FreeBuf(outBuf)
+				yield(0, scarf.UnexpectedStatusError(status))
+				return
+			}
+		}
+	}
+}
+
+func StreamPanic(ctx context.Context, panicAt uint32) iter.Seq2[uint32, error] {
+	return func(yield func(uint32, error) bool) {
+		lib, err := loadDefault()
+		if err != nil {
+			yield(0, err)
+			return
+		}
+		lib.StreamPanic(ctx, panicAt)(yield)
+	}
 }
