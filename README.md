@@ -5,158 +5,54 @@
 [![Crates.io](https://img.shields.io/crates/v/scarf.svg)](https://crates.io/crates/scarf)
 [![Go Reference](https://pkg.go.dev/badge/ekesti.dev/scarf.svg)](https://pkg.go.dev/ekesti.dev/scarf)
 
-Strongly typed, async-native Rust-to-Go FFI without `cgo`. Read the full documentation at [scarf.ekesti.dev](https://scarf.ekesti.dev).
+Strongly typed, async-native Rust-to-Go FFI without `cgo`. Annotate a Rust module with `#[scarf::bridge]` and generate idiomatic Go packages backed by [`c0`](https://c0.ekesti.dev) and [`purego`](https://github.com/ebitengine/purego) (`CGO_ENABLED=0` on desktop, native packaging on Android and iOS).
 
-`scarf` reads Rust modules annotated with `#[scarf::bridge]` and generates idiomatic Go packages powered by [`c0`](https://c0.ekesti.dev) and [`purego`](https://github.com/ebitengine/purego): no reflection, no `extern "C"` boilerplate, and `CGO_ENABLED=0` on desktop.
+Looking for ready-to-use bindings? See [`zerocgo`](https://github.com/zerocgo) for prebuilt no-`cgo` Go libraries powered by `scarf`.
 
-Looking for ready-to-use bindings? See [`zerocgo`](https://github.com/zerocgo) for prebuilt no-`cgo` Go libraries powered by `scarf` (`resvg`, `image`, `tantivy`, `regex`, `quickjs`, `pdf`, `rapier`, `rodio`, and more).
-
-#### Highlights
-
-- **Zero `cgo` on desktop, native packaging on mobile**: `CGO_ENABLED=0` across 64-bit `linux`, `darwin`, and `windows` (`amd64`, `arm64`), plus `android` (`jniLibs`) and `ios` (static `.a` with dead-strip-safe symbol tables).
-- **Idiomatic types and zero-copy borrows**: `&str`, `&[u8]`, `&mut [u8]`, `#[scarf(pod)]` slices, `OwnedBytes`, concurrent-safe `Arc<T>` objects, `Result<T, E>`, unit and payload enums, and Go `interface` callbacks (`&dyn` / `Box<dyn>` traits).
-- **Async natively**: `#[scarf(export)] async fn` maps directly to `(ctx context.Context, ...) (T, error)` via `Waker` (Tokio-ready); canceling `ctx` drops the Rust `Future`.
-- **ABI-verified and panic-safe**: checks protocol version, ABI schema hash, and POD struct layout on load; catches Rust panics as `*scarf.PanicError`.
-- **Zero-setup distribution and LTO bundling**: embed gzip-compressed binaries for `go get`, or run `scarf bundle` to merge multiple `scarf` dependencies into one LTO-deduplicated library.
+- **Rich types, zero boilerplate:** zero-copy borrows (`&str`, `&[u8]`, `#[scarf(pod)]` slices), `Arc<T>` objects, typed `Result<T, E>` errors, enums, and Go `interface` callbacks.
+- **Async natively:** `async fn` maps to `(ctx context.Context, ...) (T, error)` via `Waker` (Tokio-ready); canceling `ctx` drops the Rust `Future`.
+- **Safe and shippable:** verifies ABI schema hash and POD layouts on load, catches Rust panics as `*scarf.PanicError`, and supports embedded releases or LTO bundling via `scarf bundle`.
 
 #### Quick Start
 
-##### 1. Write a Rust `cdylib` crate
-
-Configure `Cargo.toml` with `crate-type = ["cdylib"]` and add `scarf` (`cargo add scarf`), then annotate your bridge module in `src/lib.rs`:
+1. Annotate a Rust `cdylib` crate (`cargo add scarf`):
 
 ```rust
 #[scarf::bridge]
 pub mod calc {
-    use std::sync::atomic::{AtomicI64, Ordering};
-
-    #[scarf(pod)]
-    #[derive(Clone, Copy)]
-    pub struct Vec2 {
-        pub x: f32,
-        pub y: f32,
-    }
+    #[scarf(export)]
+    pub fn add(a: i64, b: i64) -> i64 { a + b }
 
     #[scarf(export)]
-    pub enum CalcError {
-        DivisionByZero,
-    }
-
-    #[scarf(object)]
-    pub struct Counter {
-        val: AtomicI64,
-    }
-
-    impl Counter {
-        #[scarf(export)]
-        pub fn new(initial: i64) -> Self {
-            Self { val: AtomicI64::new(initial) }
-        }
-
-        #[scarf(export)]
-        pub fn add(&self, delta: i64) -> i64 {
-            self.val.fetch_add(delta, Ordering::SeqCst) + delta
-        }
-    }
-
-    #[scarf(export)]
-    pub fn dot_sum(points: &[Vec2]) -> f64 {
-        points.iter().map(|p| f64::from(p.x * p.x + p.y * p.y)).sum()
-    }
-
-    #[scarf(export)]
-    pub fn divide(a: f64, b: f64) -> Result<f64, CalcError> {
-        if b == 0.0 {
-            return Err(CalcError::DivisionByZero);
-        }
-        Ok(a / b)
-    }
-
-    #[scarf(export)]
-    pub async fn compute(x: i64) -> i64 {
-        x * 2
-    }
+    pub async fn compute(x: i64) -> i64 { x * 2 }
 }
 ```
 
-##### 2. Build the shared library and generate the Go package
+2. Build the shared library and generate the Go package:
 
 ```sh
-cargo build --release                                           # -> target/release/libcalc.{so,dylib,dll}
+cargo build --release
 cargo install scarf --features cli
 scarf gen --input src/lib.rs --out ./calc --pkg calc --lib calc
 ```
 
-`scarf gen` writes `./calc/calc_gen.go` (a regular Go package backed by the `ekesti.dev/scarf` runtime) and `./calc/calc_abi_test.go` (an ABI layout verification test).
-
-##### 3. Load and call from Go
-
-```sh
-go get ekesti.dev/scarf
-```
+3. Load and call from Go (`go get ekesti.dev/scarf`):
 
 ```go
-package main
-
-import (
-	"context"
-	"errors"
-	"fmt"
-	"log"
-
-	"ekesti.dev/scarf"
-	"example.com/myapp/calc" // generated by `scarf gen`
-)
-
-func main() {
-	// Load the compiled cdylib explicitly (or omit Init and set SCARF_CALC_LIB,
-	// or embed the library with `scarf gen --embed-dir`).
-	if err := calc.Init(scarf.WithPath("./target/release/libcalc.so")); err != nil {
-		log.Fatal(err)
-	}
-
-	sum := calc.DotSum([]calc.Vec2{{X: 3, Y: 4}, {X: 1, Y: 2}})
-
-	counter := calc.NewCounter(10)
-	defer counter.Close()
-	total := counter.Add(5)
-
-	if _, err := calc.Divide(10, 0); errors.Is(err, calc.CalcErrorDivisionByZero) {
-		fmt.Println("typed Rust error:", err)
-	}
-
-	val, err := calc.Compute(context.Background(), 21) // canceling ctx drops the Rust Future
-	fmt.Println(sum, total, val, err)
+if err := calc.Init(scarf.WithPath("./target/release/libcalc.so")); err != nil {
+	log.Fatal(err)
 }
-```
-
-```sh
-CGO_ENABLED=0 go run .
+sum := calc.Add(20, 22)
+val, err := calc.Compute(ctx, sum) // canceling ctx drops the Rust Future
 ```
 
 #### Documentation
 
-Full guides and reference live at [scarf.ekesti.dev](https://scarf.ekesti.dev):
+Full guides and API reference live at [scarf.ekesti.dev](https://scarf.ekesti.dev):
 
-- [Quick Start](https://scarf.ekesti.dev/guides/quickstart)
-- [Types and Lifetimes](https://scarf.ekesti.dev/guides/types-and-lifetimes): `pod` vs `record`, `OwnedBytes`, enums, `Arc` objects, and panic safety
-- [Callbacks](https://scarf.ekesti.dev/guides/callbacks): borrowed `&dyn` and multi-threaded `Box<dyn>` traits
-- [Async](https://scarf.ekesti.dev/guides/async): `Waker` channels, `context.Context` drop cancellation, and Tokio support
-- [Loading](https://scarf.ekesti.dev/guides/loading-and-verification): 7-step resolution, Linux `memfd`, SHA-256, and ABI checks
-- [Packaging](https://scarf.ekesti.dev/guides/packaging-and-bundling): zero-setup `go get` releases, `scarf bundle` LTO deduplication, Android, and iOS
-- [Reference](https://scarf.ekesti.dev/reference): attributes, CLI flags, `build.rs`, and runtime options
-
-Full end-to-end examples live in [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](examples/demo/demo_test.go).
-
-#### Performance
-
-FFI boundary overhead measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27 `CGO_ENABLED=0`, reproducible via `just bench`):
-
-| Benchmark | Time | Allocations |
-| --- | ---: | ---: |
-| Scalar call (`BenchmarkDemoAddF64ZeroAlloc`) | ~44 ns/op | 0 B/op, 0 allocs |
-| Borrowed POD slice (`BenchmarkDemoSumPodZeroAlloc`) | ~369 ns/op | 0 B/op, 0 allocs |
-| Rust -> Go callback (`BenchmarkDemoBorrowedCallback`) | ~304 ns/op | - |
+- [Quick Start](https://scarf.ekesti.dev/guides/quickstart) · [Types and Lifetimes](https://scarf.ekesti.dev/guides/types-and-lifetimes) · [Callbacks](https://scarf.ekesti.dev/guides/callbacks) · [Async](https://scarf.ekesti.dev/guides/async)
+- [Loading and Verification](https://scarf.ekesti.dev/guides/loading-and-verification) · [Packaging and Bundling](https://scarf.ekesti.dev/guides/packaging-and-bundling) · [Reference](https://scarf.ekesti.dev/reference)
+- End-to-end demo: [`rust/examples/demo`](rust/examples/demo/src/lib.rs) and [`examples/demo`](examples/demo/demo_test.go)
 
 ### License
 
