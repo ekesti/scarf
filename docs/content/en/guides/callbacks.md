@@ -1,17 +1,17 @@
 +++
 title = "Callbacks"
-description = "Implement Rust Send + Sync traits with Go interfaces via borrowed &dyn or thread-safe Box<dyn> handles."
+description = "Implement Rust Send + Sync traits with Go interfaces via borrowed &dyn or owned Box<dyn> handles."
 +++
 
 # Go Callbacks
 
-Annotate a `Send + Sync` Rust trait with `#[scarf(callback)]`. `scarf` generates a matching Go interface and routes Rust-to-Go calls through a single compiled `c0` trampoline.
+Mark a `Send + Sync` Rust trait with `#[scarf(callback)]` to generate a matching Go interface. Rust calls into Go through a single compiled `c0` trampoline.
 
 ## Borrowed (`&dyn Trait`) vs owned (`Box<dyn Trait>`)
 
-- **`&dyn Trait`** is borrowed for the duration of the FFI call. It has the lowest overhead and is automatically released when the call returns.
-- **`Box<dyn Trait>`** transfers ownership to Rust. You can move it onto Rust OS worker threads (`std::thread::spawn`), pass it into async tasks, or store it inside a `#[scarf(object)]`. When Rust drops the `Box`, the Go callback handle is released automatically.
-- Large return payloads (for example, returning a multi-KB `[]byte` or `string` from Go to Rust) are drained automatically in a single callback invocation.
+- **`&dyn Trait`** is borrowed for the duration of a single synchronous FFI call. It has the lowest overhead and releases its Go callback slot when the call returns.
+- **`Box<dyn Trait>`** transfers ownership to Rust. You can move it onto Rust worker threads (`std::thread::spawn`), pass it into `async fn` or streams, or store it in a `#[scarf(object)]`. Dropping the `Box` in Rust releases the Go callback handle automatically.
+- Large return payloads (such as multi-KB `[]byte` or `string` returns from Go to Rust) are transferred back to Rust in one callback invocation.
 
 ## Example
 
@@ -72,13 +72,13 @@ func (myListener) TransformBlob(data []byte) []byte {
 	return out
 }
 
-// Implement Result-returning callbacks with standard Go errors.
+// Return generated error types or standard Go errors for Result callbacks.
 type mapResolver map[string]string
 
 func (r mapResolver) Resolve(key string) (string, error) {
 	v, ok := r[key]
 	if !ok {
-		return "", demo.MathErrorDivisionByZero{} // typed Rust error propagated back to Rust
+		return "", demo.MathErrorDivisionByZero{}
 	}
 	return v, nil
 }

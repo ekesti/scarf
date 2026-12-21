@@ -1,6 +1,6 @@
 +++
 title = "Runtime Options"
-description = "Go runtime options in ekesti.dev/scarf with concrete configuration examples."
+description = "Go runtime options in ekesti.dev/scarf with configuration examples."
 +++
 
 # Runtime Options (`ekesti.dev/scarf`)
@@ -11,9 +11,9 @@ Pass any combination of `scarf.Option` values to `<pkg>.Init(...)`, `<pkg>.Open(
 | --- | --- |
 | `scarf.WithPath(path)` | Load an explicit shared library file path |
 | `scarf.WithName(stem)` | Override the platform library stem name |
-| `scarf.WithEnvVar(name)` | Override the environment variable checked for a path |
+| `scarf.WithEnvVar(name)` | Override the environment variable checked for a library path |
 | `scarf.WithSearchDirs(dirs...)` | Append extra directories searched for the library |
-| `scarf.WithSHA256(hexDigest)` | Require the resolved library file to match a SHA-256 digest before `dlopen` |
+| `scarf.WithSHA256(hexDigest)` | Require the resolved library file to match a SHA-256 hex digest before `dlopen` |
 | `scarf.WithEmbedded(data)` | Provide raw or gzip-compressed library bytes (typically from `//go:embed`) |
 | `scarf.WithCacheDir(dir)` | Override the extraction cache directory for embedded binaries |
 | `scarf.WithSystemLib(stem)` | Load by stem name via the OS dynamic linker (clears embedded and static defaults) |
@@ -31,7 +31,7 @@ err := calc.Init(
 )
 ```
 
-### Search custom directories with a custom env var override
+### Search custom directories with an environment variable override
 
 ```go
 // Checks $MYAPP_CALC_LIB first, then ./libs and /usr/local/lib.
@@ -44,24 +44,24 @@ lib, err := calc.Open(
 ### Override an embedded package with a system library (or Android `jniLibs`)
 
 ```go
-// Ignores any embedded default and calls dlopen("libcalc.so") / LoadLibrary("calc.dll").
+// Clears any embedded default and calls dlopen("libcalc.so") / LoadLibrary("calc.dll").
 err := calc.Init(scarf.WithSystemLib("calc"))
 ```
 
-### Override the extraction cache directory for embedded binaries
+### Set the extraction cache directory for embedded binaries
 
 ```go
-// Used when memfd_create is unavailable (macOS, Windows, or strict Linux sandboxes).
+// Extracted libraries are stored under a SHA-256 subdirectory here.
+// On Linux, if the cache directory is read-only, scarf falls back to memfd_create.
 err := calc.Init(scarf.WithCacheDir(filepath.Join(os.TempDir(), "myapp-native")))
 ```
 
 ### Resolve symbols from a statically linked binary (iOS)
 
-`scarf bundle --target aarch64-apple-ios` generates this automatically so `ld64 -dead_strip` cannot strip exported Rust symbols:
+`scarf bundle --target aarch64-apple-ios` generates this call automatically so `ld64 -dead_strip` cannot remove exported Rust symbols:
 
 ```go
-// Resolved through the generated C lookup trampoline linked into libscarf_bundle.a.
 calc.SetDefaultOptions(scarf.WithStaticLookup(lookupFnAddr))
 ```
 
-For the full 7-step resolution order, see [Loading](/guides/loading-and-verification).
+For the full 7-step lookup order, see [Loading](/guides/loading-and-verification).

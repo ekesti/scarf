@@ -1,16 +1,16 @@
 +++
 title = "Scarf Overview"
 nav_title = "Overview"
-description = "Strongly typed, async-native Rust-to-Go FFI without cgo, powered by c0 and purego."
+description = "Typed, async-native Rust-to-Go FFI without cgo, powered by c0 and purego."
 +++
 
 # Scarf Overview
 
-`scarf` (`ekesti.dev/scarf`) turns a `#[scarf::bridge]` Rust module into an idiomatic Go package powered by [`c0`](https://c0.ekesti.dev) and [`purego`](https://github.com/ebitengine/purego) :badge[CGO_ENABLED=0]{variant="accent"} :badge[Async-native]{variant="info"} :badge[ABI-verified]{variant="success"}.
+`scarf` (`ekesti.dev/scarf`) generates a typed Go package from a `#[scarf::bridge]` Rust module and calls it through [`c0`](https://c0.ekesti.dev) and [`purego`](https://github.com/ebitengine/purego) :badge[CGO_ENABLED=0]{variant="accent"} :badge[Async-native]{variant="info"} :badge[ABI-verified]{variant="success"}.
 
-No `extern "C"` boilerplate, no runtime `reflect`, and `CGO_ENABLED=0` on 64-bit `linux`, `darwin`, and `windows` (`amd64`, `arm64`), plus `android` (`jniLibs`) and `ios` (static `.a`).
+You write Rust functions, structs, enums, `Arc` objects, callbacks, iterators, and `async fn`. `scarf` generates both the `extern "C"` exports in Rust and the Go wrappers that call them without `cgo` on 64-bit `linux`, `darwin`, and `windows` (`amd64`, `arm64`), and supports native packaging on `android` (`jniLibs`) and `ios` (static `.a`).
 
-## 30-second taste
+## Minimal example
 
 ::code-group
 
@@ -45,21 +45,26 @@ if err := calc.Init(scarf.WithPath("./target/release/libcalc.so")); err != nil {
 	log.Fatal(err)
 }
 
-// Zero-copy POD slice borrow (0 allocs/op)
+// Borrow Go slice memory directly (0 allocs/op)
 sum := calc.DotSum([]calc.Vec2{{X: 3, Y: 4}, {X: 1, Y: 2}})
 
-// Typed Rust Result<T, E> matched with errors.Is
+// Match typed Rust Result<T, E> errors with errors.Is
 if _, err := calc.Divide(10, 0); errors.Is(err, calc.CalcErrorDivisionByZero) {
 	fmt.Println("cannot divide by zero")
 }
 
-// Rust async fn bridged to context.Context (canceling ctx drops the Future)
+// Drive Rust async fn with context.Context (canceling ctx drops the Future)
 ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 defer cancel()
 val, err := calc.Compute(ctx, 21)
 ```
 
-```sh [build and run]
+```sh [scaffold or generate]
+# Option A: scaffold a full Rust + Go project interactively
+cargo install scarf --features cli
+scarf new
+
+# Option B: generate bindings for an existing crate
 cargo build --release
 scarf gen --input src/lib.rs --out ./calc --pkg calc --lib calc
 CGO_ENABLED=0 go run .
@@ -72,29 +77,29 @@ CGO_ENABLED=0 go run .
 type = "tip"
 title = "Prebuilt bindings"
 +++
-Need ready-to-use `CGO_ENABLED=0` packages? Check [`zerocgo`](https://github.com/zerocgo) (`resvg`, `image`, `tantivy`, `regex`, `quickjs`, `pdf`, `rapier`, `rodio`, and more).
+Need ready-to-use `CGO_ENABLED=0` packages? See [`zerocgo`](https://github.com/zerocgo) (`resvg`, `image`, `tantivy`, `regex`, `quickjs`, `pdf`, `rapier`, `rodio`, and more).
 ::
 
 ## Guides
 
 :::cards{cols=2}
-::card{title="Quick Start" href="/guides/quickstart" badge="Start" description="Full runnable Rust + Go walkthrough from Cargo.toml to CGO_ENABLED=0 go run."}
+::card{title="Quick Start" href="/guides/quickstart" badge="Start" description="Create a project with scarf new or wire up a Rust cdylib and Go caller by hand."}
 ::
-::card{title="Types and Lifetimes" href="/guides/types-and-lifetimes" badge="Core" description="pod vs record structs, zero-copy &mut [u8] and OwnedBytes, payload enums, Arc objects, and panics."}
+::card{title="Types and Lifetimes" href="/guides/types-and-lifetimes" badge="Core" description="POD vs record structs, zero-copy &mut [u8] and OwnedBytes, enums, Arc objects, and panic handling."}
 ::
-::card{title="Callbacks" href="/guides/callbacks" badge="Traits" description="Implement Rust traits in Go with borrowed &dyn or thread-safe Box<dyn> handles."}
+::card{title="Callbacks" href="/guides/callbacks" badge="Traits" description="Implement Rust Send + Sync traits in Go with borrowed &dyn or owned Box<dyn> handles."}
 ::
-::card{title="Async and Streaming" href="/guides/async" badge="Async" description="Bridge async fn, Rust iterators, and scarf::Stream to context.Context and iter.Seq with drop cancellation."}
+::card{title="Async and Streaming" href="/guides/async" badge="Async" description="Bridge async fn, Rust iterators, and scarf::Stream to context.Context and iter.Seq."}
 ::
-::card{title="Loading" href="/guides/loading-and-verification" badge="Runtime" description="Init vs Open, SHA-256 verification, embedded memfd loading, and ABI layout checks."}
+::card{title="Loading" href="/guides/loading-and-verification" badge="Runtime" description="Init vs Open, library search order, SHA-256 checks, cache extraction, and ABI validation."}
 ::
-::card{title="Packaging" href="/guides/packaging-and-bundling" badge="Release" description="Zero-setup go get releases, scarf bundle LTO deduplication, Android jniLibs, and iOS .a."}
+::card{title="Packaging" href="/guides/packaging-and-bundling" badge="Release" description="Zero-setup go get releases, scarf bundle LTO merging, Android jniLibs, and iOS static .a."}
 ::
 :::
 
 ## Boundary overhead
 
-Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27 `CGO_ENABLED=0`, `just bench`):
+Measured on Linux `amd64` (Ryzen 7 PRO 8840HS, Go 1.27, `CGO_ENABLED=0`, `just bench`):
 
 | Benchmark | Time | Allocations |
 | --- | ---: | ---: |

@@ -1,14 +1,14 @@
 +++
 title = "Scarf: Typed Rust-to-Go FFI Without cgo"
 nav_title = "Home"
-description = "Strongly typed, async-native Rust-to-Go FFI without cgo, powered by c0 and purego."
+description = "Typed, async-native Rust-to-Go FFI without cgo, powered by c0 and purego."
 layout = "landing"
 +++
 
 ::::hero
 +++
 title = "Rust-to-Go FFI\nwithout cgo"
-lead = "Annotate a Rust module with #[scarf::bridge] and call it like native Go. Zero-copy borrows, async futures, callbacks, and LTO bundling."
+lead = "Mark a Rust module with #[scarf::bridge] and generate a regular Go package. Zero-copy borrows, async futures, iter.Seq streams, callbacks, and LTO bundling."
 install = "go get ekesti.dev/scarf"
 actions = [
   { label = "Read the docs", to = "/overview" },
@@ -18,7 +18,7 @@ actions = [
 
 ::blueprint
 +++
-label = "Scarf's stack from Go down to compiled Rust. Generated wrappers call through c0 and purego with zero reflection and verify the ABI schema hash on load."
+label = "Scarf's stack from Go down to compiled Rust. Generated wrappers call through c0 and purego without reflection and verify the protocol version and ABI schema hash on load."
 grid = [34, 22]
 projection = "iso"
 origin = [10, 14]
@@ -37,13 +37,13 @@ wires = [
 ]
 notes = [
   { to = "app", at = [20, 4], text = "CGO_ENABLED=0 on desktop" },
-  { to = "gen", at = [20, 7], text = "Idiomatic types, errors, Context" },
-  { to = "abi", at = [20, 10], text = "Compiled stubs, zero reflection" },
-  { to = "bridge", at = [20, 13], text = "catch_unwind and ABI schema hash" },
-  { to = "rust", at = [20, 16], text = "Embedded, memfd, jniLibs, or static .a" },
+  { to = "gen", at = [20, 7], text = "Typed Go API, errors, Context, iter.Seq" },
+  { to = "abi", at = [20, 10], text = "Compiled stubs, no reflect" },
+  { to = "bridge", at = [20, 13], text = "catch_unwind and schema hash" },
+  { to = "rust", at = [20, 16], text = "Embedded cache/memfd, jniLibs, or .a" },
 ]
 dims = [
-  { from = [0.8, 4], to = [0.8, 17], label = "no extern C boilerplate", offset = 0 },
+  { from = [0.8, 4], to = [0.8, 17], label = "no extern C glue", offset = 0 },
 ]
 +++
 ::
@@ -52,8 +52,8 @@ dims = [
 
 ::::chapter
 +++
-title = "Write Rust,\ncall idiomatic Go"
-lead = "Zero-copy POD slices, OwnedBytes, Arc objects, typed Result errors, callbacks, and load-time ABI hash checks with no extern C glue."
+title = "Write Rust,\ncall regular Go"
+lead = "Borrow POD slices without allocation, return Rust-owned buffers with OwnedBytes, map Result enums to errors.Is, and verify the ABI schema hash when the library opens."
 columns = 2
 +++
 
@@ -85,18 +85,18 @@ pub mod calc {
 
 ```go [main.go]
 if err := calc.Init(scarf.WithPath("./libcalc.so")); err != nil {
-	log.Fatal(err) // verifies protocol, schema hash, POD layout
+	log.Fatal(err) // verifies protocol version and ABI schema hash
 }
 
-// Zero-copy POD slice borrow (0 allocs/op)
+// Borrow Go slice memory directly (0 allocs/op)
 sum := calc.DotSum([]calc.Vec2{{X: 3, Y: 4}, {X: 1, Y: 2}})
 
-// Typed Rust error matched with standard errors.Is
+// Match typed Rust errors with standard errors.Is
 if _, err := calc.Divide(10, 0); errors.Is(err, calc.CalcErrorDivisionByZero) {
 	fmt.Println("cannot divide by zero")
 }
 
-// Rust async fn bridged directly to context.Context
+// Drive a Rust async fn with context.Context
 val, err := calc.Compute(ctx, 21)
 ```
 
@@ -105,7 +105,7 @@ val, err := calc.Compute(ctx, 21)
 ::::chapter
 +++
 title = "Rust async fn meets\ncontext.Context"
-lead = "Export any async fn or Arc object async method. Scarf bridges Rust Waker notifications into a buffered Go channel with no parked OS thread, and canceling ctx immediately drops the Rust Future."
+lead = "Export any async fn, async object method, or scarf::Stream. Scarf wakes the waiting goroutine through a buffered channel without parking an OS thread, and canceling ctx drops the Rust Future immediately."
 +++
 
 ::blueprint
@@ -148,7 +148,7 @@ dims = [
 ::::chapter
 +++
 title = "Merge crates into\none LTO binary"
-lead = "Importing multiple Scarf packages does not mean shipping multiple copies of Rust std. scarf bundle discovers every dependency via go list -deps and links one deduplicated library for desktop, Android, or iOS."
+lead = "When a Go app imports several Scarf packages, scarf bundle finds them with go list -deps and links all of their Rust crates into one shared library for desktop, Android, or iOS."
 +++
 
 ::blueprint
@@ -161,7 +161,7 @@ parts = [
   { id = "p3", at = [0.5, 11.5], size = [10, 3], label = "zerocgo/regex", note = "//scarf:crate" },
   { id = "bundle", at = [15, 5.5], size = [11, 5], label = "scarf bundle", note = "go list -deps + LTO", fill = "solid" },
   { id = "one", at = [29.5, 5.5], size = [9, 5], label = "1 binary", note = "1 copy of std", accent = true },
-  { id = "desk", at = [42.5, 1.5], size = [13, 3.2], label = "Desktop: embed", note = "gzip + memfd" },
+  { id = "desk", at = [42.5, 1.5], size = [13, 3.2], label = "Desktop: embed", note = "gzip + cache/memfd" },
   { id = "andr", at = [42.5, 6.4], size = [13, 3.2], label = "Android: system", note = "APK jniLibs" },
   { id = "ios", at = [42.5, 11.3], size = [13, 3.2], label = "iOS: static .a", note = "WithStaticLookup", fill = "hatch" },
 ]
@@ -190,11 +190,11 @@ title = "Start reading"
 ::directory
 +++
 items = [
-  { icon = "rocket", title = "Quick Start", text = "Build a Rust cdylib, run scarf gen, and call it with CGO_ENABLED=0.", to = "/guides/quickstart" },
-  { icon = "layers", title = "Types and Lifetimes", text = "POD structs, records, OwnedBytes, Arc objects, enums, and panic safety.", to = "/guides/types-and-lifetimes" },
+  { icon = "rocket", title = "Quick Start", text = "Scaffold a project with scarf new or wire up a Rust cdylib by hand.", to = "/guides/quickstart" },
+  { icon = "layers", title = "Types and Lifetimes", text = "POD structs, records, OwnedBytes, Arc objects, enums, and panic handling.", to = "/guides/types-and-lifetimes" },
   { icon = "reload", title = "Callbacks", text = "Implement Rust Send + Sync traits with Go interfaces via &dyn or Box<dyn>.", to = "/guides/callbacks" },
   { icon = "timer", title = "Async and Streaming", text = "Bridge async fn, Rust iterators, and scarf::Stream to context.Context and iter.Seq.", to = "/guides/async" },
-  { icon = "shield", title = "Loading", text = "Library resolution, Linux memfd loading, SHA-256, and ABI checks.", to = "/guides/loading-and-verification" },
+  { icon = "shield", title = "Loading", text = "Library lookup order, SHA-256 verification, cache extraction, and ABI checks.", to = "/guides/loading-and-verification" },
   { icon = "package", title = "Packaging", text = "Zero-setup go get releases, scarf bundle LTO merging, Android, and iOS.", to = "/guides/packaging-and-bundling" },
 ]
 +++

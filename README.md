@@ -5,13 +5,22 @@
 [![Crates.io](https://img.shields.io/crates/v/scarf.svg)](https://crates.io/crates/scarf)
 [![Go Reference](https://pkg.go.dev/badge/ekesti.dev/scarf.svg)](https://pkg.go.dev/ekesti.dev/scarf)
 
-Strongly typed, async-native Rust-to-Go FFI without `cgo`. Annotate a Rust module with `#[scarf::bridge]` and generate idiomatic Go packages backed by [`c0`](https://c0.ekesti.dev) and [`purego`](https://github.com/ebitengine/purego) (`CGO_ENABLED=0` on desktop, native packaging on Android and iOS).
+Typed, async-native Rust-to-Go FFI without `cgo`. Mark a Rust module with `#[scarf::bridge]` and generate a regular Go package backed by [`c0`](https://c0.ekesti.dev) and [`purego`](https://github.com/ebitengine/purego) (`CGO_ENABLED=0` on desktop, native packaging on Android and iOS).
 
-- **Rich types, zero boilerplate:** zero-copy borrows (`&str`, `&[u8]`, `#[scarf(pod)]` slices), `Arc<T>` objects, typed `Result<T, E>` errors, enums, and Go `interface` callbacks.
-- **Async natively:** `async fn` maps to `(ctx context.Context, ...) (T, error)` via `Waker` (Tokio-ready); canceling `ctx` drops the Rust `Future`.
-- **Safe and shippable:** verifies ABI schema hash and POD layouts on load, catches Rust panics as `*scarf.PanicError`, and supports embedded releases or LTO bundling via `scarf bundle`.
+- **Rich types, no `extern "C"` glue:** zero-copy borrows (`&str`, `&[u8]`, `#[scarf(pod)]` slices), `OwnedBytes`, `Arc<T>` objects, typed `Result<T, E>` errors, enums, and Go `interface` callbacks.
+- **Async and streaming:** `async fn` maps to `(ctx context.Context, ...) (T, error)` via `Waker` (Tokio-ready), and Rust iterators / `scarf::Stream` map to Go `iter.Seq` / `iter.Seq2` with immediate drop cancellation.
+- **Verified and shippable:** checks protocol version and ABI schema hash on load, checks POD layouts in generated tests, catches Rust panics as `*scarf.PanicError`, and supports `scarf new` project scaffolding plus LTO bundling via `scarf bundle`.
 
 #### Quick Start
+
+Scaffold a full Rust + Go project interactively:
+
+```sh
+cargo install scarf --features cli
+scarf new
+```
+
+Or wire up an existing Rust `cdylib` crate manually:
 
 1. Annotate a Rust `cdylib` crate (`cargo add scarf`):
 
@@ -30,7 +39,6 @@ pub mod calc {
 
 ```sh
 cargo build --release
-cargo install scarf --features cli
 scarf gen --input src/lib.rs --out ./calc --pkg calc --lib calc
 ```
 

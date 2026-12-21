@@ -1,35 +1,35 @@
 +++
 title = "Types and Lifetimes"
-description = "Type mapping between Rust and Go, pod vs record structs, zero-copy buffers, enums, Arc objects, and panic safety."
+description = "Rust-to-Go type mapping, pod vs record structs, zero-copy buffers, enums, Arc objects, and panic handling."
 +++
 
 # Types and Lifetimes
 
-`scarf` maps Rust types onto idiomatic Go types while keeping hot paths zero-copy and verifying layout safety on load.
+`scarf` passes scalars and borrowed slices directly across FFI and wire-encodes compound owned values.
 
 ## Type mapping
 
 | Rust | Go | Transfer mechanism |
 | --- | --- | --- |
 | `bool`, `i8..i64`, `u8..u64`, `isize`, `usize`, `f32`, `f64` | `bool`, `int8..int64`, `uint8..uint64`, `int`, `uint`, `float32`, `float64` | Passed directly in registers |
-| `&str`, `&[u8]`, `&mut [u8]` | `string`, `[]byte` | Zero-copy pointer + length borrow for call duration |
-| `#[scarf(pod)] struct` | `struct` (`structs.HostLayout`) | Passed directly; layout verified at load time |
+| `&str`, `&[u8]`, `&mut [u8]` | `string`, `[]byte` | Zero-copy pointer and length borrow for the call duration |
+| `#[scarf(pod)] struct` | `struct` (`structs.HostLayout`) | Flat C layout; verified by `TestGeneratedABIContract` |
 | `&[Pod]`, `&mut [Pod]` | `[]Pod` | Zero-copy slice borrow (supports in-place mutation) |
-| `scarf::OwnedBytes` | `*scarf.OwnedBytes` | Zero-copy Rust-owned buffer; read via `Bytes()`, free via `Close()` |
-| `String`, `Vec<T>`, `Option<T>` | `string`, `[]T`, `*T` (`nil` for `None`) | Wire-encoded value copy across boundary |
-| `#[scarf(record)] struct` | `struct` | Wire-encoded value copy across boundary |
-| `#[scarf(export)] enum` (unit) | `type E uint32` + typed constants | Passed by value; implements `error` in `Result` |
-| `#[scarf(export)] enum` (payload) | Sealed `interface` + per-variant structs | Wire-encoded; implements `error` in `Result` |
+| `scarf::OwnedBytes` | `*scarf.OwnedBytes` | Rust-owned byte buffer; read with `Bytes()`, free with `Close()` |
+| `String`, `Vec<T>`, `Option<T>` | `string`, `[]T`, `*T` (`nil` for `None`) | Wire-encoded value copy |
+| `#[scarf(record)] struct` | `struct` | Wire-encoded value copy |
+| `#[scarf(export)] enum` (unit) | `type E uint32` + typed constants | Passed by value; implements `error` when used in `Result` |
+| `#[scarf(export)] enum` (payload) | Sealed `interface` + per-variant structs | Wire-encoded; implements `error` when used in `Result` |
 | `#[scarf(object)] struct` / `&Self` / `&Other` | `*Object` (`Close()`) | Opaque handle backed by `Arc<T>` |
 | `&dyn Trait` / `Box<dyn Trait>` | Go `interface` | Borrowed (sync) or owned (thread-safe) callback handle |
 | `Result<T, E>` / `Result<(), E>` | `(T, error)` / `error` | Typed error `E` or `*scarf.PanicError` |
 | `#[scarf(export)] async fn` | `(ctx context.Context, ...) (T, error)` | Waker-bridged `Future` |
-| `impl Iterator<Item = T>` / `Box<dyn Iterator<Item = T> + Send>` | `iter.Seq[T]` (`iter.Seq2[T, error]` for `Result<T, E>`) | Lazy pull iterator; `break` drops Rust iterator immediately |
+| `impl Iterator<Item = T>` / `Box<dyn Iterator<Item = T> + Send>` | `iter.Seq[T]` (`iter.Seq2[T, error]` for `Result<T, E>`) | Pull iterator; `break` drops the Rust iterator immediately |
 | `scarf::Stream<T>` / `scarf::Stream<Result<T, E>>` | `(ctx context.Context, ...) iter.Seq2[T, error]` | Waker-bridged async stream; `break` or `ctx` cancel drops immediately |
 
 ## `#[scarf(pod)]` vs `#[scarf(record)]`
 
-Use `#[scarf(pod)]` for flat C-compatible structs (`#[derive(Clone, Copy)]`, containing primitives and nested `pod` structs). `scarf` automatically applies `#[repr(C)]` in Rust and `structs.HostLayout` in Go, verifies size, alignment, and field offsets on library load, and passes `&[Pod]` / `&mut [Pod]` slices with zero allocations:
+Use `#[scarf(pod)]` for flat `Clone + Copy` structs whose fields are primitives or other `pod` structs. `scarf` emits `#[repr(C)]` in Rust and `structs.HostLayout` in Go, exports layout metadata for `TestGeneratedABIContract`, and passes `&[Pod]` / `&mut [Pod]` slices with zero allocations:
 
 ```rust
 #[scarf(pod)]
@@ -50,7 +50,7 @@ pub fn scale_in_place(rects: &mut [Rect], factor: f32) {
 }
 ```
 
-Use `#[scarf(record)]` for nested value structs with owned fields (`String`, `Vec<T>`, `Option<T>`, enums, `pod` structs, or other records):
+Use `#[scarf(record)]` for value structs containing owned fields (`String`, `Vec<T>`, `Option<T>`, enums, `pod` structs, or other records):
 
 ```rust
 #[scarf(record)]
@@ -64,8 +64,8 @@ pub struct Profile {
 
 ## Zero-copy buffers (`&mut [u8]` and `scarf::OwnedBytes`)
 
-- **Caller-provided buffers:** accept `&mut [u8]` (or `&mut [Pod]`) in Rust to write directly into a Go slice with `0 allocs/op`. For unknown output sizes, return the required length so Go can resize and retry when `dst` is too small.
-- **Rust-owned buffers (`scarf::OwnedBytes`):** when Rust allocates a large result (for example, an encoded PNG or rendered framebuffer), return `scarf::OwnedBytes::new(vec)`. In Go, read the underlying memory directly without copying and release it with `Close()`:
+- **Caller-owned buffers:** accept `&mut [u8]` or `&mut [Pod]` to write directly into a Go slice with `0 allocs/op`. When the output size is not known upfront, return the required length so Go can resize and call again.
+- **Rust-owned buffers (`scarf::OwnedBytes`):** when Rust allocates a large payload (such as an encoded image or rendered framebuffer), return `scarf::OwnedBytes::new(vec)`. Go reads the slice in place without copying and frees it with `Close()`:
 
 ```rust
 use scarf::OwnedBytes;
@@ -80,12 +80,14 @@ pub fn render_rgba(width: u32, height: u32) -> OwnedBytes {
 ```go
 buf := pkg.RenderRgba(800, 600)
 defer buf.Close()
-pixels := buf.Bytes() // zero-copy view into Rust memory; nil after Close()
+pixels := buf.Bytes() // view into Rust memory; nil after Close()
 ```
+
+Do not retain slices derived from `buf.Bytes()` after calling `buf.Close()`.
 
 ## Enums and typed errors
 
-**Unit enums** generate `uint32` constants (such as `CalcErrorDivisionByZero`) that implement `error` and match via `errors.Is`:
+**Unit enums** generate `uint32` constants (such as `CalcErrorDivisionByZero`) that implement `error` and match with `errors.Is`:
 
 ```go
 if _, err := calc.Divide(10, 0); errors.Is(err, calc.CalcErrorDivisionByZero) {
@@ -93,7 +95,7 @@ if _, err := calc.Divide(10, 0); errors.Is(err, calc.CalcErrorDivisionByZero) {
 }
 ```
 
-**Payload enums** generate a sealed Go interface (`Shape`, `MathError`) plus one struct per variant. Tuple variants expose a `Value` field; struct variants keep their named fields:
+**Payload enums** generate a sealed Go interface plus one struct per variant. Single-field tuple variants expose a `Value` field; struct variants keep their named fields:
 
 ```rust
 #[scarf(export)]
@@ -131,13 +133,13 @@ if _, err := demo.SafeDiv(-3.5, 2); err != nil {
 
 ## Objects (`#[scarf(object)]`) and lifetimes
 
-- An object struct is stored behind `Arc<T>` in Rust. All exported methods take `&self` and can be called concurrently from multiple goroutines (use `Atomic*`, `Mutex`, or `RwLock` for interior mutability).
-- Methods can accept other objects by reference (`pub fn merge_from(&self, other: &Self) -> i64`), including passing the same handle to itself (`c.MergeFrom(c)`) without deadlocking.
-- Call `defer obj.Close()` when finished. `Close()` is idempotent, and closing a handle while an `async` method is still running returns immediately while the in-flight Rust `Future` completes on its cloned `Arc<T>`.
+- Object structs are stored behind `Arc<T>` in Rust. Exported methods take `&self` and can be called concurrently from multiple goroutines (use `Atomic*`, `Mutex`, or `RwLock` for interior mutability).
+- Methods can borrow other objects by reference (`pub fn merge_from(&self, other: &Self) -> i64`), including passing a handle to itself (`c.MergeFrom(c)`).
+- Always call `defer obj.Close()`. `Close()` is idempotent. Closing a handle while an `async` method is still running is safe because the in-flight `Future` holds its own `Arc<T>` clone.
 
 ## Panic safety
 
-Every FFI entrypoint runs inside `std::panic::catch_unwind`:
+Every generated FFI entrypoint runs inside `std::panic::catch_unwind`:
 
-- If the Rust function returns `Result<T, E>` (or is `async fn`), a Rust panic returns a `*scarf.PanicError` as Go's `error` (matchable with `errors.As`).
-- If the Rust function is infallible, Go panics with `*scarf.PanicError` (recoverable with `recover()`) instead of aborting the process.
+- On functions returning `Result<T, E>`, `async fn`, or `scarf::Stream`, a Rust panic becomes a `*scarf.PanicError` returned as Go's `error` (matchable with `errors.As`).
+- On infallible functions, Go panics with `*scarf.PanicError` (recoverable with `recover()`) instead of unwinding across FFI and aborting the process.
