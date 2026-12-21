@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/ekesti/scarf/compare/v0.2.0...v0.3.0) - 2026-12-21
+
+### Added
+
+- add scarf new interactive project scaffolding with MiniJinja templates
+- bridge Rust iterators and scarf::Stream to Go iter.Seq/iter.Seq2
+
+### Other
+
+- normalize README headings and upgrade Prophecy to 0.2.0
+- rewrite site and README with scarf new and accurate runtime behavior
+- split monolithic Rust codegen, macro, schema, and Go loader modules
+- add pkg.go.dev Links section and root doc.go
+- link directly to docs site in README
+- trim README now that full docs live on scarf.ekesti.dev
+
 ## [0.2.0](https://github.com/ekesti/scarf/compare/v0.1.0...v0.2.0) - 2026-12-20
 
 ### Added
