@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 repository = "https://github.com/ekesti/scarf"
 license = "MIT"
@@ -20,9 +20,9 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 minijinja = { version = "3", default-features = false, features = ["builtins", "std_collections"] }
 proc-macro2 = "1"
 quote = "1"
-scarf = { path = "rust/scarf", version = "0.2.0" }
-scarf-macros = { path = "rust/scarf-macros", version = "0.2.0" }
-scarf-schema = { path = "rust/scarf-schema", version = "0.2.0" }
+scarf = { path = "rust/scarf", version = "0.3.0" }
+scarf-macros = { path = "rust/scarf-macros", version = "0.3.0" }
+scarf-schema = { path = "rust/scarf-schema", version = "0.3.0" }
 syn = { version = "2", features = ["full"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
 
