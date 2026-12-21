@@ -16,37 +16,29 @@ actions = [
 ]
 +++
 
-::blueprint
-+++
-label = "Scarf's stack from Go down to compiled Rust. Generated wrappers call through c0 and purego without reflection and verify the protocol version and ABI schema hash on load."
-grid = [34, 22]
-projection = "iso"
-origin = [10, 14]
-parts = [
-  { id = "rust", at = [0, 0], size = [8, 8], z = 0, label = "Rust cdylib / .a", fill = "solid" },
-  { id = "bridge", at = [0, 0], size = [8, 8], z = 3, label = "#[scarf::bridge]", fill = "hatch" },
-  { id = "abi", at = [0, 0], size = [8, 8], z = 6, label = "c0 + purego", accent = true },
-  { id = "gen", at = [0, 0], size = [8, 8], z = 9, label = "Generated Go pkg", fill = "grid" },
-  { id = "app", at = [0, 0], size = [8, 8], z = 12, label = "Your Go app" },
-]
-wires = [
-  { from = "app", to = "gen", at = [4, 4], style = "signal" },
-  { from = "gen", to = "abi", at = [4, 4], style = "signal" },
-  { from = "abi", to = "bridge", at = [4, 4], style = "signal" },
-  { from = "bridge", to = "rust", at = [4, 4], style = "signal" },
-]
-notes = [
-  { to = "app", at = [20, 4], text = "CGO_ENABLED=0 on desktop" },
-  { to = "gen", at = [20, 7], text = "Typed Go API, errors, Context, iter.Seq" },
-  { to = "abi", at = [20, 10], text = "Compiled stubs, no reflect" },
-  { to = "bridge", at = [20, 13], text = "catch_unwind and schema hash" },
-  { to = "rust", at = [20, 16], text = "Embedded cache/memfd, jniLibs, or .a" },
-]
-dims = [
-  { from = [0.8, 4], to = [0.8, 17], label = "no extern C glue", offset = 0 },
-]
-+++
-::
+```lineform
+title "Scarf FFI Stack"
+projection iso
+
+stack dz=2.2 {
+  plate rust "Rust cdylib / .a" {
+    bin: store "Compiled Rust" fill=solid detail="Embedded cache/memfd, Android jniLibs, or iOS static .a"
+  }
+  plate bridge "#[scarf::bridge]" {
+    macro: box "Export Shims" fill=hatch detail="catch_unwind, wire codecs, and 64-bit ABI schema hash"
+  }
+  plate abi "c0 + purego" {
+    tramp: box "Compiled Stubs" accent detail="Zero reflection, direct register and slice ABI"
+  }
+  plate go "Generated Go Package" {
+    pkg: box "Your Go App" fill=grid detail="CGO_ENABLED=0 typed API, errors, Context, and iter.Seq"
+  }
+}
+
+go.pkg -> abi.tramp "CGO_ENABLED=0" style=signal
+abi.tramp -> bridge.macro "no reflect" style=signal
+bridge.macro -> rust.bin "schema hash" style=signal
+```
 
 ::::
 
@@ -108,40 +100,31 @@ title = "Rust async fn meets\ncontext.Context"
 lead = "Export any async fn, async object method, or scarf::Stream. Scarf wakes the waiting goroutine through a buffered channel without parking an OS thread, and canceling ctx drops the Rust Future immediately."
 +++
 
-::blueprint
-+++
-label = "Async execution timeline. Calling a Go wrapper creates a Rust Future and binds a Waker channel. When Rust calls waker.wake(), the goroutine polls across FFI until Poll::Ready. If ctx.Done() fires first, Go calls future_drop so Rust Drop guards run immediately."
-grid = [58, 16]
-parts = [
-  { kind = "label", at = [0.5, 3.0], size = [8.5, 2], label = "Go goroutine" },
-  { kind = "label", at = [0.5, 7.2], size = [8.5, 2], label = "Waker channel" },
-  { kind = "label", at = [0.5, 11.4], size = [8.5, 2], label = "Rust Future" },
-  { id = "call", kind = "bar", at = [10, 3.0], size = [7.5, 2.2], label = "Compute(ctx)", note = "starts future" },
-  { id = "fut1", kind = "bar", at = [12, 11.4], size = [7.5, 2.2], label = "Poll::Pending", note = "registers Waker", fill = "hatch" },
-  { id = "wake", kind = "bar", at = [20.5, 7.2], size = [8.5, 2.2], label = "waker.wake()", note = "buffered chan", accent = true },
-  { id = "poll2", kind = "bar", at = [29.5, 3.0], size = [7, 2.2], label = "poll again" },
-  { id = "ready", kind = "bar", at = [31, 11.4], size = [8.5, 2.2], label = "Poll::Ready", note = "returns value", fill = "solid" },
-  { id = "cancel", kind = "region", at = [41.5, 2.2], size = [15.5, 12.2], label = "on ctx.Done()" },
-  { id = "ctx", kind = "bar", at = [42.5, 3.0], size = [13.5, 2.2], label = "ctx canceled", note = "returns ctx.Err()" },
-  { id = "drop", kind = "bar", at = [42.5, 11.4], size = [13.5, 2.2], label = "future_drop", note = "runs Drop guards", accent = true },
-]
-wires = [
-  { from = "call.s", to = "fut1.n", style = "signal" },
-  { from = "fut1.e", to = "wake.s:0.25", style = "signal" },
-  { from = "wake.n:0.75", to = "poll2.s:0.3", style = "signal" },
-  { from = "poll2.s:0.7", to = "ready.n", style = "signal" },
-  { from = "ctx.s", to = "drop.n", label = "immediate drop", style = "signal" },
-]
-marks = [
-  { kind = "axis", at = [9.5, 1.8], to = [9.5, 14.8] },
-  { kind = "axis", at = [40.5, 1.8], to = [40.5, 14.8] },
-]
-dims = [
-  { from = [9.5, 1.0], to = [40.5, 1.0], label = "no parked OS thread", offset = 0, accent = true },
-  { from = [40.5, 1.0], to = [57.0, 1.0], label = "cancellation path", offset = 0 },
-]
-+++
-::
+```lineform
+title "Async Waker & Cancellation Bridge"
+
+row gap=2 align=center {
+  group flow "Normal Completion (no parked OS thread)" badge="WAKER" {
+    col gap=1.2 align=center {
+      call: box "Go: Compute(ctx)" color=blue detail="Creates Rust Future and binds a buffered Waker channel"
+      pend: box "Rust: Poll::Pending" fill=hatch detail="Registers Go-backed Waker and returns without blocking an OS thread"
+      wake: bus "waker.wake()" accent detail="Signals the buffered Go channel from any Rust thread or runtime"
+      ready: box "Rust: Poll::Ready" fill=solid color=green detail="Goroutine polls again across FFI and decodes the result"
+    }
+  }
+  group cancel "On ctx.Done()" badge="CANCEL" {
+    col gap=1.2 align=center {
+      ctx: box "ctx canceled" color=yellow detail="Go select wakes immediately on ctx.Done()"
+      drop: box "future_drop" accent detail="Drops the boxed Rust Future so Drop guards run immediately"
+    }
+  }
+}
+
+flow.call -> flow.pend "start" style=signal
+flow.pend -> flow.wake "notify" style=signal
+flow.wake -> flow.ready "poll again" style=signal
+cancel.ctx -> cancel.drop "immediate drop" style=signal
+```
 
 ::::
 
@@ -151,34 +134,36 @@ title = "Merge crates into\none LTO binary"
 lead = "When a Go app imports several Scarf packages, scarf bundle finds them with go list -deps and links all of their Rust crates into one shared library for desktop, Android, or iOS."
 +++
 
-::blueprint
-+++
-label = "scarf bundle discovers imported Scarf packages via go list -deps and //scarf:crate directives, merges them into one LTO-deduplicated Rust library, and stages embed, jniLibs, or static .a outputs per platform."
-grid = [56, 17]
-parts = [
-  { id = "p1", at = [0.5, 1.5], size = [10, 3], label = "zerocgo/resvg", note = "//scarf:crate" },
-  { id = "p2", at = [0.5, 6.5], size = [10, 3], label = "zerocgo/image", note = "//scarf:crate" },
-  { id = "p3", at = [0.5, 11.5], size = [10, 3], label = "zerocgo/regex", note = "//scarf:crate" },
-  { id = "bundle", at = [15, 5.5], size = [11, 5], label = "scarf bundle", note = "go list -deps + LTO", fill = "solid" },
-  { id = "one", at = [29.5, 5.5], size = [9, 5], label = "1 binary", note = "1 copy of std", accent = true },
-  { id = "desk", at = [42.5, 1.5], size = [13, 3.2], label = "Desktop: embed", note = "gzip + cache/memfd" },
-  { id = "andr", at = [42.5, 6.4], size = [13, 3.2], label = "Android: system", note = "APK jniLibs" },
-  { id = "ios", at = [42.5, 11.3], size = [13, 3.2], label = "iOS: static .a", note = "WithStaticLookup", fill = "hatch" },
-]
-wires = [
-  { from = "p1.e", to = "bundle.w" },
-  { from = "p2.e", to = "bundle.w" },
-  { from = "p3.e", to = "bundle.w" },
-  { from = "bundle.e", to = "one.w", style = "signal" },
-  { from = "one.e", to = "desk.w", style = "signal" },
-  { from = "one.e", to = "andr.w", style = "signal" },
-  { from = "one.e", to = "ios.w", style = "signal" },
-]
-dims = [
-  { from = [29.5, 10.5], to = [38.5, 10.5], label = "-tags scarf_noembed", offset = 2.4, accent = true },
-]
-+++
-::
+```lineform
+title "scarf bundle LTO Deduplication"
+
+row gap=2 align=center {
+  group deps "Imported Go Packages" badge="go list -deps" {
+    col gap=1 align=stretch {
+      p1: box "zerocgo/resvg" detail="Declares //scarf:crate directive"
+      p2: box "zerocgo/image" detail="Declares //scarf:crate directive"
+      p3: box "zerocgo/regex" detail="Declares //scarf:crate directive"
+    }
+  }
+  bundle: box "scarf bundle" fill=solid color=blue detail="Merges discovered Rust crates into one Cargo workspace with LTO"
+  one: store "1 LTO Binary" accent detail="Single copy of Rust std and shared crates (-tags scarf_noembed)"
+  group targets "Platform Packaging" badge="TARGETS" {
+    col gap=1 align=stretch {
+      desk: box "Desktop: embed" color=green detail="Gzipped cdylib extracted to SHA-256 cache (Linux memfd fallback)"
+      andr: box "Android: system" color=cyan detail="Unembedded .so staged for APK jniLibs via WithSystemLib"
+      ios: box "iOS: static .a" fill=hatch color=yellow detail="Static library with generated lookup table (WithStaticLookup)"
+    }
+  }
+}
+
+deps.p1 -> bundle
+deps.p2 -> bundle
+deps.p3 -> bundle
+bundle -> one "LTO" style=signal
+one -> targets.desk style=signal
+one -> targets.andr style=signal
+one -> targets.ios style=signal
+```
 
 ::::
 

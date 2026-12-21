@@ -1,4 +1,4 @@
-### scarf
+## scarf
 
 [![Docs](https://img.shields.io/badge/docs-scarf.ekesti.dev-e07a5f)](https://scarf.ekesti.dev)
 [![CI](https://github.com/ekesti/scarf/actions/workflows/ci.yml/badge.svg)](https://github.com/ekesti/scarf/actions/workflows/ci.yml)
@@ -11,7 +11,7 @@ Typed, async-native Rust-to-Go FFI without `cgo`. Mark a Rust module with `#[sca
 - **Async and streaming:** `async fn` maps to `(ctx context.Context, ...) (T, error)` via `Waker` (Tokio-ready), and Rust iterators / `scarf::Stream` map to Go `iter.Seq` / `iter.Seq2` with immediate drop cancellation.
 - **Verified and shippable:** checks protocol version and ABI schema hash on load, checks POD layouts in generated tests, catches Rust panics as `*scarf.PanicError`, and supports `scarf new` project scaffolding plus LTO bundling via `scarf bundle`.
 
-#### Quick Start
+### Quick Start
 
 Scaffold a full Rust + Go project interactively:
 
@@ -52,11 +52,13 @@ sum := calc.Add(20, 22)
 val, err := calc.Compute(ctx, sum) // canceling ctx drops the Rust Future
 ```
 
-#### Links
+### Links
 
 - [Documentation](https://scarf.ekesti.dev)
 - [Prebuilt bindings (zerocgo)](https://github.com/zerocgo)
 
 ### License
 
-[MIT](LICENSE). Made by [Ray](https://github.com/so1ve) & [Ekesti Labs](https://github.com/ekesti) with ♥️
+Copyright © 2026 [Ray](https://github.com/so1ve) ([Ekesti Labs](https://github.com/ekesti))
+
+`scarf` is licensed under the [MIT License](LICENSE).
