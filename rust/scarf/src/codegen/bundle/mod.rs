@@ -1,16 +1,23 @@
+mod discover;
+mod render;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use scarf_schema::PROTOCOL_VERSION;
 
+pub(super) use self::discover::detect_crate_meta;
+pub use self::discover::{discover_packages, parse_crate_directive, read_cargo_crate_names};
+use self::discover::{infer_go_package_info, resolve_extra_crates};
+pub use self::render::generate_bundle_go;
+use self::render::{render_bundle_cargo_toml, render_bundle_lib_rs, write_if_changed};
 use super::DEFAULT_RUNTIME_IMPORT;
-use super::go::{build_tag_os, normalize_embed_dir};
+use super::go::normalize_embed_dir;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BundleMode {
@@ -45,13 +52,6 @@ pub struct CrateFeatureConfig {
 
 /// Parses a `--crate-features` spec of the form
 /// `<crate>=[no-default,][feat1,feat2,...]`.
-///
-/// Examples:
-/// - `zerocgo-resvg=no-default,svgz` -> `default_features: false, features:
-///   ["svgz"]`
-/// - `zerocgo-resvg=no-default` -> `default_features: false, features: []`
-/// - `zerocgo-image=tiff,qoi` -> `default_features: true, features: ["tiff",
-///   "qoi"]`
 pub fn parse_crate_feature_spec(spec: &str) -> Result<(String, CrateFeatureConfig), String> {
     let Some((raw_name, raw_feats)) = spec.split_once('=') else {
         return Err(format!(
@@ -120,8 +120,7 @@ pub struct BundleOptions {
     /// Target `GOARCH` (inferred from `target` or host when `None`).
     pub goarch: Option<String>,
     /// Packaging mode (`Embed`, `Static`, or `System`). When `None`, inferred
-    /// from `goos` (`Static` for `ios`, `System` for `android`, `Embed`
-    /// elsewhere).
+    /// from `goos`.
     pub mode: Option<BundleMode>,
     /// Relative directory under `out_dir` where the staged library is written.
     pub embed_dir: String,
@@ -135,8 +134,7 @@ pub struct BundleOptions {
     /// Additional local Rust crate directories (e.g. host app crates) to link
     /// into the same deduplicated bundle.
     pub extra_crates: Vec<PathBuf>,
-    /// Per-crate Cargo feature overrides keyed by Cargo package name (e.g.
-    /// `"zerocgo-resvg"`).
+    /// Per-crate Cargo feature overrides keyed by Cargo package name.
     pub crate_features: BTreeMap<String, CrateFeatureConfig>,
     /// Cargo workspace directory used to build the bundle.
     pub work_dir: Option<PathBuf>,
@@ -427,304 +425,20 @@ fn validate_unique_bridge_modules(crates: &[BundledPackage]) -> Result<(), Strin
     Ok(())
 }
 
-pub(super) fn detect_crate_meta(input: &Path, out_dir: &Path) -> Option<CrateMeta> {
-    let input_abs = fs::canonicalize(input).ok()?;
-    let out_abs = fs::canonicalize(out_dir).ok()?;
-
-    let mut cur = input_abs.parent()?;
-    loop {
-        let manifest = cur.join("Cargo.toml");
-        if manifest.is_file() {
-            let rel = cur.strip_prefix(&out_abs).ok()?;
-            let rel_str = path_to_slash(rel)?;
-            let (pkg_name, _) = read_cargo_crate_names(&manifest).ok()?;
-            return Some(CrateMeta {
-                name: pkg_name,
-                rel_path: rel_str,
-            });
-        }
-        cur = cur.parent()?;
-    }
-}
-
-fn path_to_slash(path: &Path) -> Option<String> {
-    let mut parts = Vec::new();
-    for comp in path.components() {
-        let std::path::Component::Normal(seg) = comp else {
-            return None;
-        };
-        parts.push(seg.to_str()?);
-    }
-    if parts.is_empty() {
-        Some(".".to_string())
-    } else {
-        Some(parts.join("/"))
-    }
-}
-
-pub fn discover_packages(
-    dir: &Path,
-    include_tests: bool,
-    goos: &str,
-    goarch: &str,
-    cgo_enabled: bool,
-) -> Result<Vec<BundledPackage>, String> {
-    let mut cmd = Command::new("go");
-    cmd.current_dir(dir)
-        .env("GOOS", goos)
-        .env("GOARCH", goarch)
-        .env("CGO_ENABLED", if cgo_enabled { "1" } else { "0" })
-        .arg("list")
-        .arg("-deps");
-    if include_tests {
-        cmd.arg("-test");
-    }
-    cmd.args(["-f", "{{.ImportPath}}\t{{.Dir}}", "./..."]);
-
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to run `go list`: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("`go list` failed: {}", stderr.trim()));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut found = BTreeMap::<String, BundledPackage>::new();
-    for line in stdout.lines() {
-        let Some((import_path, pkg_dir)) = line.split_once('\t') else {
-            continue;
-        };
-        if import_path.is_empty()
-            || pkg_dir.is_empty()
-            || import_path.ends_with(".test")
-            || import_path.contains(' ')
-            || found.contains_key(import_path)
-        {
-            continue;
-        }
-        let dir_path = Path::new(pkg_dir);
-        if let Some(pkg) = inspect_go_package(import_path, dir_path)? {
-            found.insert(import_path.to_string(), pkg);
-        }
-    }
-
-    Ok(found.into_values().collect())
-}
-
-fn inspect_go_package(import_path: &str, pkg_dir: &Path) -> Result<Option<BundledPackage>, String> {
-    let Ok(entries) = fs::read_dir(pkg_dir) else {
-        return Ok(None);
-    };
-
-    let mut directive: Option<CrateMeta> = None;
-    let mut module_name: Option<String> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.ends_with("_gen.go") {
-            continue;
-        }
-        let Ok(src) = fs::read_to_string(&path) else {
-            continue;
-        };
-        if let Some(meta) = src.lines().take(8).find_map(parse_crate_directive) {
-            if let Some(proto) = parse_protocol_version(&src)
-                && proto != PROTOCOL_VERSION
-            {
-                return Err(format!(
-                    "package {import_path} expects scarf protocol v{proto}, but this scarf CLI uses v{PROTOCOL_VERSION}"
-                ));
-            }
-            module_name = parse_default_module_name(&src);
-            directive = Some(meta);
-            break;
-        }
-    }
-
-    let Some(meta) = directive else {
-        return Ok(None);
-    };
-    let crate_dir = pkg_dir.join(meta.rel_path);
-    let manifest = crate_dir.join("Cargo.toml");
-    if !manifest.is_file() {
-        return Ok(None);
-    }
-    let crate_dir = fs::canonicalize(&crate_dir)
-        .map_err(|e| format!("canonicalize {}: {e}", crate_dir.display()))?;
-    let (crate_name, lib_ident) = read_cargo_crate_names(&crate_dir.join("Cargo.toml"))?;
-    if module_name.is_none() {
-        module_name = detect_crate_bridge_module(&crate_dir);
-    }
-
-    Ok(Some(BundledPackage {
-        import_path: import_path.to_string(),
-        crate_name,
-        lib_ident,
-        module_name,
-        crate_dir,
-    }))
-}
-
-pub fn parse_crate_directive(line: &str) -> Option<CrateMeta> {
-    let rest = line.trim().strip_prefix("//scarf:crate ")?;
-    let mut name = None;
-    let mut rel_path = None;
-    for tok in rest.split_whitespace() {
-        if let Some(v) = tok.strip_prefix("name=") {
-            name = Some(v.to_string());
-        } else if let Some(v) = tok.strip_prefix("path=") {
-            rel_path = Some(v.to_string());
-        }
-    }
-    let name = name?;
-    let rel_path = rel_path?;
-    if name.is_empty()
-        || rel_path.is_empty()
-        || rel_path.contains("..")
-        || rel_path.starts_with('/')
-    {
-        return None;
-    }
-    Some(CrateMeta { name, rel_path })
-}
-
-fn parse_protocol_version(src: &str) -> Option<u32> {
-    for line in src.lines().take(40) {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("ExpectedProtocolVersion")
-            && let Some((_, rhs)) = rest.split_once('=')
-            && let Some(inner) = rhs.trim().strip_prefix("uint32(")
-            && let Some(num) = inner.strip_suffix(')')
-        {
-            return num.trim().parse::<u32>().ok();
-        }
-    }
-    None
-}
-
-fn parse_default_module_name(src: &str) -> Option<String> {
-    for line in src.lines().take(40) {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("DefaultModuleName")
-            && let Some((_, rhs)) = rest.split_once('=')
-        {
-            return parse_toml_string(rhs);
-        }
-    }
-    None
-}
-
-fn detect_crate_bridge_module(crate_dir: &Path) -> Option<String> {
-    let lib_rs = crate_dir.join("src").join("lib.rs");
-    let src = fs::read_to_string(lib_rs).ok()?;
-    scarf_schema::parse::parse_source_file(&src)
-        .ok()
-        .map(|s| s.module_name)
-}
-
-fn resolve_extra_crates(paths: &[PathBuf]) -> Result<Vec<BundledPackage>, String> {
-    let mut out = Vec::with_capacity(paths.len());
-    for raw in paths {
-        let dir = if raw.file_name().is_some_and(|n| n == "Cargo.toml") {
-            raw.parent().unwrap_or(raw).to_path_buf()
-        } else {
-            raw.clone()
-        };
-        let crate_dir = fs::canonicalize(&dir)
-            .map_err(|e| format!("canonicalize extra crate {}: {e}", dir.display()))?;
-        let manifest = crate_dir.join("Cargo.toml");
-        if !manifest.is_file() {
+fn validate_crate_features(
+    crates: &[BundledPackage],
+    crate_features: &BTreeMap<String, CrateFeatureConfig>,
+) -> Result<(), String> {
+    for name in crate_features.keys() {
+        if !crates.iter().any(|p| p.crate_name == *name) {
+            let known: Vec<&str> = crates.iter().map(|p| p.crate_name.as_str()).collect();
             return Err(format!(
-                "extra crate {} is missing Cargo.toml",
-                crate_dir.display()
+                "--crate-features references unknown crate {name:?} (discovered crates: {})",
+                known.join(", ")
             ));
         }
-        let (crate_name, lib_ident) = read_cargo_crate_names(&manifest)?;
-        let module_name = detect_crate_bridge_module(&crate_dir);
-        out.push(BundledPackage {
-            import_path: String::new(),
-            crate_name,
-            lib_ident,
-            module_name,
-            crate_dir,
-        });
     }
-    Ok(out)
-}
-
-pub fn read_cargo_crate_names(manifest: &Path) -> Result<(String, String), String> {
-    let src =
-        fs::read_to_string(manifest).map_err(|e| format!("read {}: {e}", manifest.display()))?;
-    let mut section = "";
-    let mut pkg_name = None;
-    let mut lib_name = None;
-
-    for raw_line in src.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line.trim_start_matches('[').trim_end_matches(']').trim();
-            continue;
-        }
-        if let Some((key, val)) = line.split_once('=') {
-            if key.trim() != "name" {
-                continue;
-            }
-            if let Some(parsed) = parse_toml_string(val) {
-                if section == "package" && pkg_name.is_none() {
-                    pkg_name = Some(parsed);
-                } else if section == "lib" && lib_name.is_none() {
-                    lib_name = Some(parsed);
-                }
-            }
-        }
-    }
-
-    let pkg_name =
-        pkg_name.ok_or_else(|| format!("missing [package] name in {}", manifest.display()))?;
-    let lib_ident = lib_name.unwrap_or_else(|| pkg_name.replace('-', "_"));
-    Ok((pkg_name, lib_ident))
-}
-
-fn parse_toml_string(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let quote = trimmed.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
-    }
-    let rest = &trimmed[1..];
-    let end = rest.find(quote)?;
-    Some(rest[..end].to_string())
-}
-
-fn infer_go_package_info(
-    out_dir: &Path,
-    goos: &str,
-    goarch: &str,
-    cgo_enabled: bool,
-) -> Option<(String, String)> {
-    let output = Command::new("go")
-        .current_dir(out_dir)
-        .env("GOOS", goos)
-        .env("GOARCH", goarch)
-        .env("CGO_ENABLED", if cgo_enabled { "1" } else { "0" })
-        .args(["list", "-f", "{{.Name}}\t{{.ImportPath}}", "."])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let line = String::from_utf8_lossy(&output.stdout);
-    let (name, import_path) = line.trim().split_once('\t')?;
-    if name.is_empty() {
-        return None;
-    }
-    Some((name.to_string(), import_path.to_string()))
+    Ok(())
 }
 
 fn host_go_target() -> (&'static str, &'static str) {
@@ -888,8 +602,6 @@ pub fn parse_native_static_libs(stderr: &str, goos: &str) -> Vec<String> {
             continue;
         }
         if let Some(lib) = tok.strip_prefix("-l") {
-            // Skip duplicate libc/libSystem/libgcc_s flags that the C driver
-            // links automatically.
             let skip = lib.is_empty()
                 || !is_safe_flag_arg(lib)
                 || matches!(lib, "c" | "System" | "gcc_s" | "unwind")
@@ -901,7 +613,6 @@ pub fn parse_native_static_libs(stderr: &str, goos: &str) -> Vec<String> {
         i += 1;
     }
 
-    // Ensure minimal baseline math/dl flags when rustc output didn't list them.
     match goos {
         "darwin" | "ios" => {
             if seen.insert("-lm".to_string()) {
@@ -926,278 +637,6 @@ fn is_safe_flag_arg(s: &str) -> bool {
         && !s.starts_with('@')
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
-}
-
-fn validate_crate_features(
-    crates: &[BundledPackage],
-    crate_features: &BTreeMap<String, CrateFeatureConfig>,
-) -> Result<(), String> {
-    for name in crate_features.keys() {
-        if !crates.iter().any(|p| p.crate_name == *name) {
-            let known: Vec<&str> = crates.iter().map(|p| p.crate_name.as_str()).collect();
-            return Err(format!(
-                "--crate-features references unknown crate {name:?} (discovered crates: {})",
-                known.join(", ")
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn render_bundle_cargo_toml(
-    lib_name: &str,
-    packages: &[BundledPackage],
-    crate_features: &BTreeMap<String, CrateFeatureConfig>,
-    mode: BundleMode,
-) -> String {
-    let (crate_type, strip_mode) = match mode {
-        BundleMode::Static => ("staticlib", "debuginfo"),
-        BundleMode::Embed | BundleMode::System => ("cdylib", "symbols"),
-    };
-    let mut out = String::new();
-    let _ = writeln!(out, "[package]");
-    let _ = writeln!(out, "name = \"scarf-bundle\"");
-    let _ = writeln!(out, "version = \"0.1.0\"");
-    let _ = writeln!(out, "edition = \"2024\"");
-    let _ = writeln!(out, "publish = false\n");
-    let _ = writeln!(out, "[workspace]\n");
-    let _ = writeln!(out, "[lib]");
-    let _ = writeln!(out, "name = {lib_name:?}");
-    let _ = writeln!(out, "crate-type = [{crate_type:?}]\n");
-    let _ = writeln!(out, "[dependencies]");
-    for pkg in packages {
-        let path_str = pkg.crate_dir.to_string_lossy().replace('\\', "/");
-        match crate_features.get(&pkg.crate_name) {
-            Some(cfg) => {
-                let mut fields = vec![format!("path = {path_str:?}")];
-                if !cfg.default_features {
-                    fields.push("default-features = false".to_string());
-                }
-                if !cfg.features.is_empty() {
-                    let feats: Vec<String> =
-                        cfg.features.iter().map(|f| format!("{f:?}")).collect();
-                    fields.push(format!("features = [{}]", feats.join(", ")));
-                }
-                let _ = writeln!(out, "{} = {{ {} }}", pkg.crate_name, fields.join(", "));
-            }
-            None => {
-                let _ = writeln!(out, "{} = {{ path = {path_str:?} }}", pkg.crate_name);
-            }
-        }
-    }
-    let _ = writeln!(out, "\n[profile.release]");
-    let _ = writeln!(out, "strip = {strip_mode:?}");
-    let _ = writeln!(out, "lto = \"fat\"");
-    let _ = writeln!(out, "codegen-units = 1");
-    out
-}
-
-fn render_bundle_lib_rs(packages: &[BundledPackage], mode: BundleMode) -> String {
-    let mut out = String::from("// Code generated by scarf bundle. DO NOT EDIT.\n\n");
-    for pkg in packages {
-        let _ = writeln!(out, "pub use {};", pkg.lib_ident);
-    }
-    if mode == BundleMode::Static {
-        let modules: Vec<&str> = packages
-            .iter()
-            .filter_map(|p| p.module_name.as_deref())
-            .collect();
-        if !modules.is_empty() {
-            let _ = writeln!(out, "\nunsafe extern \"C\" {{");
-            for m in &modules {
-                let _ = writeln!(
-                    out,
-                    "    fn __scarf_{m}_lookup(name_ptr: *const u8, name_len: usize) -> usize;"
-                );
-            }
-            let _ = writeln!(out, "}}");
-        }
-        let _ = writeln!(
-            out,
-            "\n#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn __scarf_bundle_lookup(name_ptr: *const u8, name_len: usize) -> usize {{"
-        );
-        for m in &modules {
-            let _ = writeln!(
-                out,
-                "    let p = unsafe {{ __scarf_{m}_lookup(name_ptr, name_len) }};"
-            );
-            let _ = writeln!(out, "    if p != 0 {{");
-            let _ = writeln!(out, "        return p;");
-            let _ = writeln!(out, "    }}");
-        }
-        let _ = writeln!(out, "    let _ = (name_ptr, name_len);");
-        let _ = writeln!(out, "    0");
-        let _ = writeln!(out, "}}");
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn generate_bundle_go(
-    pkg_name: &str,
-    out_import_path: Option<&str>,
-    runtime_import: &str,
-    lib_name: &str,
-    staged_rel: &str,
-    goos: &str,
-    goarch: &str,
-    is_ios_sim: bool,
-    mode: BundleMode,
-    native_ldflags: &[String],
-    packages: &[BundledPackage],
-) -> String {
-    let os_tag = build_tag_os(goos);
-    let is_mobile = matches!(goos, "android" | "ios");
-    let sim_suffix = if goos == "ios" && goarch == "arm64" {
-        if is_ios_sim {
-            " && ios_sim"
-        } else {
-            " && !ios_sim"
-        }
-    } else {
-        ""
-    };
-
-    let mut remote_imports: Vec<(String, &str)> = Vec::new();
-    let mut calls: Vec<String> = Vec::new();
-    for pkg in packages {
-        if out_import_path.is_some_and(|out_imp| !out_imp.is_empty() && out_imp == pkg.import_path)
-        {
-            calls.push("SetDefaultOptions(opt)".to_string());
-        } else {
-            let alias = format!("scarfpkg{}", remote_imports.len());
-            calls.push(format!("{alias}.SetDefaultOptions(opt)"));
-            remote_imports.push((alias, pkg.import_path.as_str()));
-        }
-    }
-
-    let mut out = String::new();
-    let _ = writeln!(out, "// Code generated by scarf bundle. DO NOT EDIT.\n");
-
-    match mode {
-        BundleMode::Embed => {
-            let _ = writeln!(
-                out,
-                "//go:build {os_tag} && {goarch}{sim_suffix} && scarf_noembed\n"
-            );
-            let _ = writeln!(out, "package {pkg_name}\n");
-            let _ = writeln!(out, "import (");
-            let _ = writeln!(out, "\t_ \"embed\"\n");
-            if !calls.is_empty() {
-                let _ = writeln!(out, "\t{}", super::format_runtime_import(runtime_import));
-                for (alias, imp) in &remote_imports {
-                    let _ = writeln!(out, "\t{alias} {imp:?}");
-                }
-            }
-            let _ = writeln!(out, ")\n");
-            let _ = writeln!(out, "//go:embed {staged_rel}");
-            let _ = writeln!(out, "var scarfEmbeddedBundle []byte\n");
-            if !calls.is_empty() {
-                let _ = writeln!(out, "func init() {{");
-                let _ = writeln!(out, "\topt := scarf.WithEmbedded(scarfEmbeddedBundle)");
-                for call in &calls {
-                    let _ = writeln!(out, "\t{call}");
-                }
-                let _ = writeln!(out, "}}");
-            }
-        }
-        BundleMode::Static => {
-            if is_mobile {
-                let _ = writeln!(out, "//go:build cgo && {os_tag} && {goarch}{sim_suffix}\n");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "//go:build cgo && {os_tag} && {goarch}{sim_suffix} && scarf_noembed\n"
-                );
-            }
-            let _ = writeln!(out, "package {pkg_name}\n");
-            let mut ldflags = format!("${{SRCDIR}}/{staged_rel}");
-            if native_ldflags.is_empty() {
-                match goos {
-                    "darwin" | "ios" => ldflags.push_str(" -lm"),
-                    "linux" | "android" => ldflags.push_str(" -lm -ldl"),
-                    _ => {}
-                }
-            } else {
-                for f in native_ldflags {
-                    ldflags.push(' ');
-                    ldflags.push_str(f);
-                }
-            }
-            let _ = writeln!(out, "/*");
-            let _ = writeln!(out, "#cgo LDFLAGS: {ldflags}");
-            let _ = writeln!(out, "#include <stddef.h>");
-            let _ = writeln!(out, "#include <stdint.h>");
-            let _ = writeln!(
-                out,
-                "extern uintptr_t __scarf_bundle_lookup(const uint8_t *name_ptr, size_t name_len);"
-            );
-            let _ = writeln!(out, "static uintptr_t scarf_bundle_lookup_ptr(void) {{");
-            let _ = writeln!(out, "\treturn (uintptr_t)__scarf_bundle_lookup;");
-            let _ = writeln!(out, "}}");
-            let _ = writeln!(out, "*/");
-            let _ = writeln!(out, "import \"C\"\n");
-            if !calls.is_empty() {
-                let _ = writeln!(out, "import (");
-                let _ = writeln!(out, "\t{}", super::format_runtime_import(runtime_import));
-                for (alias, imp) in &remote_imports {
-                    let _ = writeln!(out, "\t{alias} {imp:?}");
-                }
-                let _ = writeln!(out, ")\n");
-            }
-            let _ = writeln!(out, "func scarfBundleLookupAddr() uintptr {{");
-            let _ = writeln!(out, "\treturn uintptr(C.scarf_bundle_lookup_ptr())");
-            let _ = writeln!(out, "}}\n");
-            let _ = writeln!(out, "func init() {{");
-            if calls.is_empty() {
-                let _ = writeln!(out, "\t_ = scarfBundleLookupAddr()");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "\topt := scarf.WithStaticLookup(scarfBundleLookupAddr())"
-                );
-                for call in &calls {
-                    let _ = writeln!(out, "\t{call}");
-                }
-            }
-            let _ = writeln!(out, "}}");
-        }
-        BundleMode::System => {
-            if is_mobile {
-                let _ = writeln!(out, "//go:build {os_tag} && {goarch}{sim_suffix}\n");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "//go:build {os_tag} && {goarch}{sim_suffix} && scarf_noembed\n"
-                );
-            }
-            let _ = writeln!(out, "package {pkg_name}\n");
-            if !calls.is_empty() {
-                let _ = writeln!(out, "import (");
-                let _ = writeln!(out, "\t{}", super::format_runtime_import(runtime_import));
-                for (alias, imp) in &remote_imports {
-                    let _ = writeln!(out, "\t{alias} {imp:?}");
-                }
-                let _ = writeln!(out, ")\n");
-                let _ = writeln!(out, "func init() {{");
-                let _ = writeln!(out, "\topt := scarf.WithSystemLib({lib_name:?})");
-                for call in &calls {
-                    let _ = writeln!(out, "\t{call}");
-                }
-                let _ = writeln!(out, "}}");
-            }
-        }
-    }
-    out
-}
-
-fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
-    if let Ok(existing) = fs::read_to_string(path)
-        && existing == content
-    {
-        return Ok(());
-    }
-    fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -1324,8 +763,6 @@ mod tests {
             },
         ];
 
-        // Desktop embed mode excludes android/ios and avoids self-import when
-        // out_dir matches pkg.
         let go = generate_bundle_go(
             "lyon",
             Some("github.com/zerocgo/lyon"),
@@ -1344,8 +781,6 @@ mod tests {
         assert!(go.contains("\tSetDefaultOptions(opt)"));
         assert!(go.contains("scarfpkg0.SetDefaultOptions(opt)"));
 
-        // iOS device vs simulator static modes use distinct build tags & direct
-        // static lookup.
         let ios_dev = generate_bundle_go(
             "main",
             Some("example.com/app"),
@@ -1380,8 +815,6 @@ mod tests {
         );
         assert!(ios_sim.contains("//go:build cgo && ios && arm64 && ios_sim\n"));
 
-        // Android system mode uses scarf.WithSystemLib (clears any embedded
-        // default).
         let android_go = generate_bundle_go(
             "main",
             Some("example.com/app"),
@@ -1399,15 +832,11 @@ mod tests {
         assert!(!android_go.contains("//go:embed"));
         assert!(android_go.contains("opt := scarf.WithSystemLib(\"scarf_bundle\")"));
 
-        // Static bundle lib.rs references every module's __scarf_<mod>_lookup
-        // directly.
         let lib_rs = render_bundle_lib_rs(&pkgs, BundleMode::Static);
         assert!(lib_rs.contains("__scarf_lyon_lookup"));
         assert!(lib_rs.contains("__scarf_resvg_lookup"));
         assert!(lib_rs.contains("pub unsafe extern \"C\" fn __scarf_bundle_lookup"));
 
-        // Cargo.toml switches crate-type, strip, and per-crate feature
-        // overrides cleanly.
         let mut feats = BTreeMap::new();
         let (k1, v1) = parse_crate_feature_spec("zerocgo-resvg=no-default,svgz").unwrap();
         let (k2, v2) = parse_crate_feature_spec("zerocgo-lyon=svg").unwrap();
