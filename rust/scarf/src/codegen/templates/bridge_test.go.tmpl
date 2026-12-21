@@ -1,0 +1,93 @@
+package << pkg >>
+
+import (
+<%- if with_async %>
+	"context"
+<%- endif %>
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	<< runtime_import_stmt >>
+)
+
+func openTestLib(t testing.TB) *Library {
+	t.Helper()
+	if os.Getenv("SCARF_REQUIRE_EMBEDDED") != "" {
+		lib, err := Open()
+		if err != nil {
+			t.Fatalf("Open (embedded): %v", err)
+		}
+		t.Cleanup(func() { _ = lib.Close() })
+		return lib
+	}
+
+	path := os.Getenv("SCARF_TEST_LIB")
+	if path == "" {
+<%- if is_app %>
+		path = filepath.Join("..", "..", "rust", "target", "release", scarf.PlatformLibFilename(DefaultLibName))
+<%- else %>
+		path = filepath.Join("rust", "target", "release", scarf.PlatformLibFilename(DefaultLibName))
+<%- endif %>
+	}
+	lib, err := Open(scarf.WithPath(path))
+	if err != nil {
+		t.Fatalf("Open(%q): %v", path, err)
+	}
+	t.Cleanup(func() { _ = lib.Close() })
+	return lib
+}
+
+func TestBridgeBasics(t *testing.T) {
+	lib := openTestLib(t)
+
+	if got := lib.DotSum([]Vec2{{X: 3, Y: 4}, {X: 1, Y: 2}}); got != 30 {
+		t.Fatalf("DotSum = %v, want 30", got)
+	}
+
+	v, err := lib.Divide(10, 4)
+	if err != nil || v != 2.5 {
+		t.Fatalf("Divide(10, 4) = (%v, %v), want (2.5, nil)", v, err)
+	}
+	if _, err := lib.Divide(10, 0); !errors.Is(err, << pascal >>ErrorDivisionByZero) {
+		t.Fatalf("Divide(10, 0) err = %v, want << pascal >>ErrorDivisionByZero", err)
+	}
+
+	c := lib.NewCounter(10)
+	defer c.Close()
+	if got := c.Add(5); got != 15 || c.Get() != 15 {
+		t.Fatalf("Counter = (%d, %d), want (15, 15)", got, c.Get())
+	}
+
+	var nums []uint32
+	for n := range lib.CountUp(5) {
+		nums = append(nums, n)
+	}
+	if !slices.Equal(nums, []uint32{0, 1, 2, 3, 4}) {
+		t.Fatalf("CountUp = %v, want [0 1 2 3 4]", nums)
+	}
+}
+<%- if with_async %>
+
+func TestAsyncAndStream(t *testing.T) {
+	lib := openTestLib(t)
+
+	got, err := lib.DelayedDouble(context.Background(), 21, 1)
+	if err != nil || got != 42 {
+		t.Fatalf("DelayedDouble = (%d, %v), want (42, nil)", got, err)
+	}
+
+	var ticks []uint32
+	for v, err := range lib.StreamTicks(context.Background(), 4, 1) {
+		if err != nil {
+			t.Fatalf("StreamTicks err: %v", err)
+		}
+		ticks = append(ticks, v)
+	}
+	if !slices.Equal(ticks, []uint32{0, 1, 2, 3}) {
+		t.Fatalf("StreamTicks = %v, want [0 1 2 3]", ticks)
+	}
+}
+<%- endif %>

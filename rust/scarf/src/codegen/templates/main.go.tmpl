@@ -1,0 +1,33 @@
+package main
+
+import (
+<%- if with_async %>
+	"context"
+<%- endif %>
+	"fmt"
+	"log"
+
+	<< runtime_import_stmt >>
+	"<< module >>/internal/<< pkg >>"
+)
+
+func main() {
+	if err := << pkg >>.Init(scarf.WithSearchDirs("rust/target/release")); err != nil {
+		log.Fatal(err)
+	}
+
+	sum := << pkg >>.DotSum([]<< pkg >>.Vec2{{X: 3, Y: 4}, {X: 1, Y: 2}})
+	fmt.Printf("DotSum = %v\n", sum)
+
+	c := << pkg >>.NewCounter(10)
+	defer c.Close()
+	fmt.Printf("Counter = %d\n", c.Add(5))
+<%- if with_async %>
+
+	val, err := << pkg >>.DelayedDouble(context.Background(), 21, 1)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("DelayedDouble(21) = %d\n", val)
+<%- endif %>
+}

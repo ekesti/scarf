@@ -1,0 +1,103 @@
+#[scarf::bridge]
+pub mod << pkg >> {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    #[scarf(pod)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Vec2 {
+        pub x: f32,
+        pub y: f32,
+    }
+
+    #[scarf(export)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum << pascal >>Error {
+        DivisionByZero,
+    }
+
+    #[scarf(object)]
+    pub struct Counter {
+        value: AtomicI64,
+    }
+
+    impl Counter {
+        #[scarf(export)]
+        pub fn new(initial: i64) -> Self {
+            Self {
+                value: AtomicI64::new(initial),
+            }
+        }
+
+        #[scarf(export)]
+        pub fn add(&self, delta: i64) -> i64 {
+            self.value.fetch_add(delta, Ordering::SeqCst) + delta
+        }
+
+        #[scarf(export)]
+        pub fn get(&self) -> i64 {
+            self.value.load(Ordering::SeqCst)
+        }
+    }
+
+    #[scarf(export)]
+    pub fn dot_sum(points: &[Vec2]) -> f64 {
+        points
+            .iter()
+            .map(|p| f64::from(p.x) * f64::from(p.x) + f64::from(p.y) * f64::from(p.y))
+            .sum()
+    }
+
+    #[scarf(export)]
+    pub fn divide(a: f64, b: f64) -> Result<f64, << pascal >>Error> {
+        if b == 0.0 {
+            return Err(<< pascal >>Error::DivisionByZero);
+        }
+        Ok(a / b)
+    }
+
+    #[scarf(export)]
+    pub fn count_up(n: u32) -> impl Iterator<Item = u32> + Send + 'static {
+        0..n
+    }
+<%- if with_async %>
+
+    #[scarf(export)]
+    pub async fn delayed_double(x: i64, delay_ms: u64) -> i64 {
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+        x * 2
+    }
+
+    #[scarf(export)]
+    pub fn stream_ticks(count: u32, delay_ms: u64) -> scarf::Stream<u32> {
+        scarf::stream(move |tx| async move {
+            for i in 0..count {
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                tx.send(i).await;
+            }
+        })
+    }
+<%- endif %>
+}
+
+#[cfg(test)]
+mod tests {
+    use super::<< pkg >>::{Counter, << pascal >>Error, Vec2, count_up, divide, dot_sum};
+
+    #[test]
+    fn smoke() {
+        assert_eq!(
+            dot_sum(&[Vec2 { x: 3.0, y: 4.0 }, Vec2 { x: 1.0, y: 2.0 }]),
+            30.0
+        );
+        assert_eq!(divide(10.0, 2.0), Ok(5.0));
+        assert_eq!(divide(10.0, 0.0), Err(<< pascal >>Error::DivisionByZero));
+        let c = Counter::new(10);
+        assert_eq!(c.add(5), 15);
+        assert_eq!(c.get(), 15);
+        assert_eq!(count_up(4).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+    }
+}

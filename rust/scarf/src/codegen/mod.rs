@@ -1,5 +1,6 @@
 pub mod bundle;
 mod go;
+pub mod scaffold;
 
 use std::fs;
 use std::path::PathBuf;

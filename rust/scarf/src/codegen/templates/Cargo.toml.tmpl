@@ -1,0 +1,20 @@
+[package]
+name = "<< crate_name >>"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+<%- if with_async %>
+scarf = { version = "<< scarf_req >>", features = ["tokio"] }
+tokio = { version = "1", default-features = false, features = ["time"] }
+<%- else %>
+scarf = "<< scarf_req >>"
+<%- endif %>
+
+[profile.release]
+strip = "symbols"
+lto = "fat"
+codegen-units = 1

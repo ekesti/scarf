@@ -1,0 +1,29 @@
+# << pkg >>
+
+Rust-to-Go `CGO_ENABLED=0` bindings powered by [scarf](https://scarf.ekesti.dev).
+
+## Development
+
+```sh
+go mod tidy
+<%- if with_justfile %>
+just check
+<%- else %>
+cargo build --release --manifest-path rust/Cargo.toml
+SCARF_TEST_LIB="$(realpath rust/target/release/lib<< lib_name >>.so)" CGO_ENABLED=0 go test -v ./...
+<%- endif %>
+```
+
+After editing `rust/src/lib.rs`, regenerate the Go bindings:
+
+```sh
+scarf gen --input rust/src/lib.rs --out << go_out >> --pkg << pkg >> --lib << lib_name >>
+```
+
+Module: `<< module >>`
+<%- if with_release %>
+
+## Releasing
+
+Trigger the **Release** workflow in GitHub Actions with a semver tag (for example `v0.1.0`). It builds all 6 desktop targets (`linux`, `darwin`, `windows` x `amd64`, `arm64`), embeds the gzipped libraries on a detached release commit, verifies `CGO_ENABLED=0 go test` with the embedded binary, and pushes the tag so Go users can `go get` without Rust installed.
+<%- endif %>

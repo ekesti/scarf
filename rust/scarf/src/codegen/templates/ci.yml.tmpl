@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    name: Rust Lint & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --manifest-path rust/Cargo.toml --all --check
+      - run: cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path rust/Cargo.toml
+
+  go-lint:
+    name: Go Vet & Cross-Compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: CGO_ENABLED=0 go vet ./...
+      - run: CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
+      - run: CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
+
+  bridge:
+    name: Bridge (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            sep: /
+            lib: rust/target/release/lib<< lib_name >>.so
+          - os: macos-latest
+            sep: /
+            lib: rust/target/release/lib<< lib_name >>.dylib
+          - os: windows-latest
+            sep: \
+            lib: rust\target\release\<< lib_name >>.dll
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build native cdylib
+        run: cargo build --release --manifest-path rust/Cargo.toml
+      - name: Run Go FFI tests
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          SCARF_TEST_LIB: ${{ github.workspace }}${{ matrix.sep }}${{ matrix.lib }}
+        run: go test -v -count=1 ./...

@@ -1,0 +1,48 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+lib_file := if os() == "macos" { "lib<< lib_name >>.dylib" } else if os() == "windows" { "<< lib_name >>.dll" } else { "lib<< lib_name >>.so" }
+
+# Regenerate Go bindings from rust/src/lib.rs
+gen:
+    scarf gen --input rust/src/lib.rs --out << go_out >> --pkg << pkg >> --lib << lib_name >>
+
+# Verify generated Go bindings are up to date
+gen-check:
+    scarf gen --input rust/src/lib.rs --out << go_out >> --pkg << pkg >> --lib << lib_name >>
+<%- if is_app %>
+    git diff --exit-code -- internal/<< pkg >>/<< pkg >>_gen.go internal/<< pkg >>/<< pkg >>_abi_test.go
+<%- else %>
+    git diff --exit-code -- << pkg >>_gen.go << pkg >>_abi_test.go
+<%- endif %>
+
+# Build the release Rust shared library
+build:
+    cargo build --release --manifest-path rust/Cargo.toml
+
+# Run Rust and Go linters plus cross-compilation checks
+lint:
+    cargo fmt --manifest-path rust/Cargo.toml --all --check
+    cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+    CGO_ENABLED=0 go vet ./...
+    CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
+    CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
+
+# Run Rust unit tests
+test-rust:
+    cargo test --manifest-path rust/Cargo.toml
+
+# Run Go FFI and ABI contract tests against the built shared library
+test-go: build
+    SCARF_TEST_LIB="$(realpath rust/target/release/{{lib_file}})" CGO_ENABLED=0 go test -v -count=1 ./...
+
+# Run Rust and Go tests
+test: test-rust test-go
+
+# Run full repository verification
+check: lint test
+<%- if is_app %>
+
+# Build the Rust cdylib and run the Go application
+run: build
+    CGO_ENABLED=0 go run .
+<%- endif %>
